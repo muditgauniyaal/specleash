@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specleash"
+version = "0.2.0"
+description = "Turn an OpenAPI spec into a local MCP server, safe by default: read-only tools on, everything else off until you enable it."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mudit Gauniyal" }]
+keywords = ["mcp", "openapi", "model-context-protocol", "ai-agents", "security"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6"]
+
+[project.scripts]
+specleash = "specleash.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/muditgauniyaal/specleash"
+Issues = "https://github.com/muditgauniyaal/specleash/issues"
+
+[tool.setuptools]
+packages = ["specleash"]
