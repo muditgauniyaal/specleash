@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.3.0
+
+Audit-driven hardening and friction removal.
+
+- Human tier overrides (`--tier-override`, policy `tool_tier_overrides`)
+  and per-tool classification confidence, for APIs whose naming lies.
+- `--trust-search-posts` for read-like POST search/query/list endpoints.
+- Enable profiles (`--profile`) for reviewed workflow bundles, and
+  `--interactive` numbered tool selection during generation.
+- OAuth refresh-token support in the generated server: token renewal with
+  caching and one retry on 401. No browser login flow.
+- Multipart file uploads, restricted to a configured `upload_dir` with
+  traversal refusal and size caps.
+- DNS pinning against rebinding: connect to the validated IP, keep the
+  original Host header and TLS SNI.
+- Injection detection hardening: Unicode normalisation, zero-width
+  stripping, homoglyph folding, base64 blob inspection, entropy flagging,
+  and spec descriptions wrapped in untrusted-data delimiters.
+- Credential redaction across URL-encoded, base64, hex and masked forms.
+- Custom auth header templates (`auth.template`, `auth.prefix`) for legacy
+  APIs. allOf schemas merged flat; truncated JSON responses return a
+  clean envelope with pagination hints instead of invalid JSON.
+- Logo, light/dark README variants and social preview assets.
+
+## 0.2.0
 
 Security and enterprise hardening, still CLI-only.
 
