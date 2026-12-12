@@ -1,0 +1,208 @@
+"""Command line interface for SpecLeash."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .core import (
+    TIERS,
+    SpecError,
+    __version__,
+    audit_spec,
+    audit_to_sarif,
+    diff_against_generated,
+    generate_server,
+    load_json_or_yaml,
+    load_policy,
+    load_spec,
+    render_audit,
+    verify_audit_log,
+    verify_generated,
+)
+
+
+def _add_tag_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--include-tag", action="append", default=[], metavar="TAG",
+                        help="Only include operations with this tag (repeatable).")
+    parser.add_argument("--exclude-tag", action="append", default=[], metavar="TAG",
+                        help="Exclude operations with this tag (repeatable).")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="specleash",
+        description="Turn an OpenAPI spec into a local MCP server, safe by default: "
+                    "read-only tools on, everything else off until you enable it.",
+    )
+    parser.add_argument("--version", action="version", version=f"specleash {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    audit = sub.add_parser("audit", help="Audit a spec before generating anything.")
+    audit.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    audit.add_argument("--json", action="store_true", help="Print the full report as JSON.")
+    audit.add_argument("--format", choices=["text", "json", "sarif"], default="text",
+                       help="Output format. sarif feeds GitHub code scanning and other CI security tooling.")
+    audit.add_argument("--policy", help="Policy file (JSON or YAML) to enforce. Violations exit non-zero.")
+    audit.add_argument("--tool-budget", type=int, default=30,
+                       help="Warn when more than this many tools would be enabled (default: 30).")
+    audit.add_argument("--fail-on-review", action="store_true",
+                       help="Exit non-zero unless readiness is 'ready with defaults'.")
+    _add_tag_filters(audit)
+
+    generate = sub.add_parser("generate", help="Generate a local MCP server folder.")
+    generate.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    generate.add_argument("--out", required=True, help="Output folder for the generated server.")
+    generate.add_argument("--name", help="Server name (default: API title from the spec).")
+    generate.add_argument("--base-url", help="Override the API base URL from the spec.")
+    generate.add_argument("--enable", action="append", default=[], metavar="TOOL",
+                          help="Enable a specific tool by name (repeatable). Use for writes you have reviewed.")
+    generate.add_argument("--enable-tier", action="append", default=[], choices=list(TIERS), metavar="TIER",
+                          help="Enable every tool in a tier (repeatable). Prefer --enable for single tools.")
+    generate.add_argument("--force", action="store_true",
+                          help="Overwrite generated files if the output folder is not empty.")
+    generate.add_argument("--tool-budget", type=int, default=30,
+                          help="Refuse to enable more than this many tools (default: 30).")
+    generate.add_argument("--allow-large-toolset", action="store_true",
+                          help="Override the tool budget. You are accepting a huge tool list on purpose.")
+    generate.add_argument("--policy", help="Policy file (JSON or YAML). Generation fails on any violation.")
+    generate.add_argument("--approval", help="Approval file (JSON or YAML) covering enabled non-read tools, with an expiry.")
+    _add_tag_filters(generate)
+
+    verify = sub.add_parser("verify", help="Verify a generated server folder against its lock file.")
+    verify.add_argument("directory", help="Generated server folder.")
+    verify.add_argument("--json", action="store_true", help="Print the result as JSON.")
+
+    serve = sub.add_parser("serve", help="Run a generated server over stdio (your MCP client normally does this).")
+    serve.add_argument("directory", help="Generated server folder.")
+
+    diff = sub.add_parser("diff", help="Compare a new spec against a generated server. Fails CI on risk escalation.")
+    diff.add_argument("directory", help="Previously generated server folder.")
+    diff.add_argument("spec", help="New OpenAPI spec file or https URL.")
+    diff.add_argument("--json", action="store_true", help="Print the diff as JSON.")
+    _add_tag_filters(diff)
+
+    verify_log = sub.add_parser("verify-log", help="Verify the hash chain in a SpecLeash audit log.")
+    verify_log.add_argument("log", help="Audit log file written via SPECLEASH_AUDIT_LOG.")
+    verify_log.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "audit":
+            spec, source = load_spec(args.spec)
+            policy = load_policy(args.policy) if args.policy else None
+            report = audit_spec(
+                spec, source=source,
+                include_tags=args.include_tag, exclude_tags=args.exclude_tag,
+                tool_budget=args.tool_budget,
+                policy=policy,
+            )
+            output_format = "json" if args.json else args.format
+            if output_format == "json":
+                print(json.dumps(report, indent=2))
+            elif output_format == "sarif":
+                print(json.dumps(audit_to_sarif(report), indent=2))
+            else:
+                print(render_audit(report))
+            if report["policy_violations"]:
+                return 2
+            if args.fail_on_review and report["readiness"] != "ready_with_defaults":
+                return 2
+            return 0
+
+        if args.command == "generate":
+            spec, source = load_spec(args.spec)
+            summary = generate_server(
+                spec,
+                out_dir=args.out,
+                source=source,
+                name=args.name,
+                base_url=args.base_url,
+                enable=args.enable,
+                enable_tiers=args.enable_tier,
+                include_tags=args.include_tag,
+                exclude_tags=args.exclude_tag,
+                force=args.force,
+                tool_budget=args.tool_budget,
+                allow_large_toolset=args.allow_large_toolset,
+                policy=load_policy(args.policy) if args.policy else None,
+                approval=load_json_or_yaml(args.approval, "Approval") if args.approval else None,
+            )
+            print(f"Generated {summary['server_name']} MCP server in {summary['out_dir']}")
+            print(f"Tools: {summary['enabled_count']} enabled of {summary['total_tools']} total "
+                  f"(read-only by default)")
+            if summary["non_read_enabled"]:
+                print(f"WARNING: non-read tools enabled: {', '.join(summary['non_read_enabled'])}")
+            env_var = summary["auth"].get("env")
+            if env_var:
+                print(f"Credential: set {env_var} in your MCP client config or shell. "
+                      "It was not written to disk.")
+            print(f"Next: add the block in {Path(summary['out_dir']) / 'mcp-client.example.json'} "
+                  "to your MCP client, then restart it.")
+            print(f"Audit first if you have not: specleash audit {args.spec}")
+            return 0
+
+        if args.command == "verify":
+            result = verify_generated(args.directory)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result["ok"]:
+                print(f"OK: {result['directory']} matches its lock file. "
+                      f"{result['enabled_count']} of {result['total_tools']} tools enabled.")
+                if result["non_read_enabled"]:
+                    print(f"Non-read tools enabled: {', '.join(result['non_read_enabled'])}")
+            else:
+                print(f"FAILED: {result['directory']}")
+                for problem in result["problems"]:
+                    print(f"  - {problem}")
+            return 0 if result["ok"] else 1
+
+        if args.command == "serve":
+            from .runtime import main as runtime_main
+
+            return runtime_main(["--dir", args.directory])
+
+        if args.command == "diff":
+            spec, _source = load_spec(args.spec)
+            result = diff_against_generated(
+                args.directory, spec,
+                include_tags=args.include_tag, exclude_tags=args.exclude_tag,
+            )
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"Added tools: {', '.join(result['added']) or 'none'}")
+                print(f"Removed tools: {', '.join(result['removed']) or 'none'}")
+                for change in result["tier_changed"]:
+                    marker = "ESCALATION" if change["escalation"] else "tier change"
+                    print(f"{marker}: {change['name']} {change['from']} -> {change['to']}")
+                if result["new_high_risk"]:
+                    print(f"New high-risk tools: {', '.join(result['new_high_risk'])}")
+                print("Diff gate: " + ("PASS" if result["ok"] else "FAIL, review before regenerating"))
+            return 0 if result["ok"] else 2
+
+        if args.command == "verify-log":
+            result = verify_audit_log(args.log)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result["ok"]:
+                print(f"OK: audit log hash chain intact across {result['entries']} entries.")
+            else:
+                print("FAILED: audit log hash chain broken.")
+                for problem in result["problems"]:
+                    print(f"  - {problem}")
+            return 0 if result["ok"] else 1
+
+    except SpecError as exc:
+        print(f"specleash: error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
