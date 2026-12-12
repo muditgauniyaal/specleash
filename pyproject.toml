@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "specleash"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn an OpenAPI spec into a local MCP server, safe by default: read-only tools on, everything else off until you enable it."
 readme = "README.md"
 requires-python = ">=3.10"
