@@ -1,4 +1,9 @@
-# SpecLeash
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="SpecLeash" width="520">
+  </picture>
+</p>
 
 Turn an OpenAPI spec into a local MCP server, safe by default.
 
