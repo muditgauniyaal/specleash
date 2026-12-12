@@ -27,8 +27,10 @@ import argparse
 import base64
 import datetime
 import hashlib
+import http.client
 import ipaddress
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -43,14 +45,14 @@ from pathlib import Path
 from typing import Any
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 
 CONFIG_KEYS = {
     "server_name", "base_url", "auth", "enabled_tools", "timeout_seconds",
     "max_response_bytes", "rate_limit_per_minute", "allow_private_network",
-    "require_approval_for_non_read", "tls",
+    "require_approval_for_non_read", "tls", "upload_dir", "max_upload_bytes",
 }
-AUTH_KEYS = {"type", "scheme", "header", "query", "env", "source", "file", "oauth"}
+AUTH_KEYS = {"type", "scheme", "header", "query", "env", "source", "file", "oauth", "refresh", "token_url", "prefix", "template"}
 TLS_KEYS = {"ca_bundle", "client_cert", "client_key"}
 SECRET_PATTERNS = [
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"),  # JWT
@@ -98,6 +100,7 @@ class GeneratedServer:
         if approval_path.is_file():
             self.approval = self._load_json("approval.json")
         self._call_times: deque[float] = deque()
+        self._oauth_cache: dict[str, Any] = {}
         self.manifest = self._load_json("tools.manifest.json")
         snapshot = self._load_json("spec.snapshot.json")
         lock = self._load_json("specleash.lock.json")
@@ -289,18 +292,95 @@ class GeneratedServer:
             if len(value) > 8192:
                 raise ServerError("Secret file is implausibly large; refusing to use it.")
             return f"file {secret_path}", value or None
+        refresh = auth.get("refresh") if isinstance(auth.get("refresh"), dict) else None
+        if refresh and refresh.get("token_url") and not self.dry_run:
+            refresh_token = os.environ.get(str(refresh.get("refresh_token_env", "")), "")
+            if refresh_token:
+                return "oauth refresh", self._oauth_access_token(refresh, refresh_token)
         env_name = auth.get("env")
         if not env_name:
             return None, None
         value = os.environ.get(env_name)
         return env_name, value or None
 
+    def _oauth_access_token(self, refresh: dict[str, Any], refresh_token: str) -> str:
+        """Exchange a refresh token for an access token, cached until expiry."""
+        cached = self._oauth_cache
+        if cached.get("token") and cached.get("expires_at", 0) > time.time() + 30:
+            return str(cached["token"])
+        token_url = str(refresh["token_url"])
+        parsed = urllib.parse.urlparse(token_url)
+        if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+            raise ServerError("OAuth token_url must be https.")
+        form = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        client_id = os.environ.get(str(refresh.get("client_id_env", "")), "")
+        client_secret = os.environ.get(str(refresh.get("client_secret_env", "")), "")
+        if client_id:
+            form["client_id"] = client_id
+        if client_secret:
+            form["client_secret"] = client_secret
+        if refresh.get("scope"):
+            form["scope"] = str(refresh["scope"])
+        request = urllib.request.Request(
+            token_url,
+            data=urllib.parse.urlencode(form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json",
+                     "User-Agent": f"specleash/{SERVER_VERSION}"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=self._tls_context()))
+        try:
+            with opener.open(request, timeout=20) as response:
+                payload = json.loads(response.read(100_000).decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise ServerError(f"OAuth token refresh failed: {exc}") from exc
+        token = payload.get("access_token")
+        if not token:
+            raise ServerError("OAuth token refresh returned no access_token.")
+        expires_in = payload.get("expires_in", 3600)
+        try:
+            ttl = max(60, int(expires_in))
+        except (TypeError, ValueError):
+            ttl = 3600
+        self._oauth_cache = {"token": token, "expires_at": time.time() + ttl}
+        return str(token)
+
+    @staticmethod
+    def _secret_variants(secret: str) -> list[str]:
+        raw = secret.encode("utf-8")
+        variants = {
+            secret,
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret, safe=""),
+            base64.b64encode(raw).decode("ascii"),
+            base64.urlsafe_b64encode(raw).decode("ascii"),
+            base64.b64encode(raw).decode("ascii").rstrip("="),
+            raw.hex(),
+        }
+        if len(secret) >= 12:
+            # Masked echoes like abcd...wxyz or abcd****wxyz.
+            variants.add(secret[:4])
+            variants.add(secret[-4:])
+        return sorted((v for v in variants if len(v) >= 4), key=len, reverse=True)
+
     @staticmethod
     def _redact(text: str, secret: str | None) -> str:
         if secret and len(secret) >= 4:
-            text = text.replace(secret, "[redacted]")
-            encoded = base64.b64encode(secret.encode("utf-8")).decode("ascii")
-            text = text.replace(encoded, "[redacted]")
+            for variant in GeneratedServer._secret_variants(secret):
+                # Short head/tail fragments only scrub in masked contexts,
+                # to avoid nuking common substrings in normal payloads.
+                if len(variant) <= 4:
+                    text = re.sub(
+                        re.escape(variant) + r"(\.{3}|\*{2,}|…)",
+                        "[redacted]\\1", text,
+                    )
+                    text = re.sub(
+                        r"(\.{3}|\*{2,}|…)" + re.escape(variant),
+                        "\\1[redacted]", text,
+                    )
+                else:
+                    text = text.replace(variant, "[redacted]")
         for pattern in SECRET_PATTERNS:
             text = pattern.sub("[redacted]", text)
         return text
@@ -361,28 +441,75 @@ class GeneratedServer:
             return any(GeneratedServer._arguments_contain_secret(item, secret) for item in value)
         return False
 
-    def _check_destination_allowed(self) -> str | None:
-        """Block private-network destinations unless explicitly allowed."""
-        if self.config.get("allow_private_network"):
-            return None
+    def _resolve_pinned(self) -> tuple[str | None, str | None]:
+        """Resolve the base host once, validate, and pin the address.
+
+        The connection is then forced to the validated IP while the Host
+        header and TLS SNI keep the original hostname, which closes the
+        DNS-rebinding gap between checking and connecting.
+        """
         hostname = urllib.parse.urlparse(self.base_url).hostname or ""
         try:
-            infos = socket.getaddrinfo(hostname, None)
-        except OSError as exc:
-            return f"Could not resolve {hostname}: {exc}"
-        for info in infos:
-            address = info[4][0]
+            literal = ipaddress.ip_address(hostname)
+            addresses = [str(literal)]
+        except ValueError:
             try:
-                ip = ipaddress.ip_address(address)
-            except ValueError:
-                continue
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return (
-                    f"Destination {hostname} resolves to non-public address {address}. "
-                    "Blocked. Set allow_private_network in the config only if this is an "
-                    "internal API you intend the agent to reach."
+                infos = socket.getaddrinfo(hostname, None)
+            except OSError as exc:
+                return None, f"Could not resolve {hostname}: {exc}"
+            addresses = []
+            for info in infos:
+                address = info[4][0]
+                if address not in addresses:
+                    addresses.append(address)
+        if not addresses:
+            return None, f"Could not resolve {hostname}: no addresses."
+        if not self.config.get("allow_private_network"):
+            for address in addresses:
+                try:
+                    ip = ipaddress.ip_address(address)
+                except ValueError:
+                    continue
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return None, (
+                        f"Destination {hostname} resolves to non-public address {address}. "
+                        "Blocked. Set allow_private_network in the config only if this is an "
+                        "internal API you intend the agent to reach."
+                    )
+        return addresses[0], None
+
+    def _pinned_opener(self, pinned_ip: str) -> urllib.request.OpenerDirector:
+        hostname = urllib.parse.urlparse(self.base_url).hostname or ""
+        tls_context = self._tls_context()
+
+        class PinnedHTTPConnection(http.client.HTTPConnection):
+            def connect(self) -> None:  # noqa: D102
+                self.sock = socket.create_connection(
+                    (pinned_ip, self.port), self.timeout, self.source_address
                 )
-        return None
+                if self._tunnel_host:
+                    self._tunnel()
+
+        class PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:  # noqa: D102
+                raw_sock = socket.create_connection(
+                    (pinned_ip, self.port), self.timeout, self.source_address
+                )
+                self.sock = tls_context.wrap_socket(raw_sock, server_hostname=hostname)
+
+        class PinnedHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req):  # noqa: ANN001, ANN202
+                return self.do_open(PinnedHTTPConnection, req)
+
+        class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req):  # noqa: ANN001, ANN202
+                return self.do_open(PinnedHTTPSConnection, req, context=tls_context)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+                return None
+
+        return urllib.request.build_opener(NoRedirect(), PinnedHTTPHandler(), PinnedHTTPSHandler())
 
     def _tls_context(self) -> ssl.SSLContext:
         tls = self.config.get("tls", {}) if isinstance(self.config.get("tls", {}), dict) else {}
@@ -443,7 +570,11 @@ class GeneratedServer:
         if secret and len(secret) >= 8 and self._arguments_contain_secret(arguments, secret):
             raise ServerError("Tool arguments contain the credential value. Refusing to send it anywhere except the auth header.")
         if secret:
-            if auth_type == "bearer":
+            if auth.get("template"):
+                headers[str(auth.get("header", "Authorization"))] = str(auth["template"]).replace("{token}", secret)
+            elif auth.get("prefix") is not None:
+                headers[str(auth.get("header", "Authorization"))] = f"{auth['prefix']}{secret}"
+            elif auth_type == "bearer":
                 headers["Authorization"] = f"Bearer {secret}"
             elif auth_type == "basic":
                 token = base64.b64encode(secret.encode("utf-8")).decode("ascii")
@@ -457,13 +588,60 @@ class GeneratedServer:
         if query:
             url += "?" + urllib.parse.urlencode(query)
         body: bytes | None = None
-        if has_body_root:
+        if "file_upload" in tool.get("flags", []) and body_obj:
+            body, content_type = self._multipart_body(tool, body_obj)
+            headers["Content-Type"] = content_type
+        elif has_body_root:
             body = json.dumps(body_root).encode("utf-8")
             headers["Content-Type"] = "application/json"
         elif body_obj:
             body = json.dumps(body_obj).encode("utf-8")
             headers["Content-Type"] = "application/json"
         return url, headers, body, secret
+
+    def _multipart_body(self, tool: dict[str, Any], fields: dict[str, Any]) -> tuple[bytes, str]:
+        """Build a multipart body. Files must live inside upload_dir.
+
+        The model names a file; it never gets to name a path outside the
+        allowlisted directory, so an upload tool cannot become a local
+        file exfiltration tool.
+        """
+        upload_dir = str(self.config.get("upload_dir", "")).strip()
+        if not upload_dir:
+            raise ServerError(
+                "This tool uploads files. Set upload_dir in specleash.config.json to the "
+                "one directory files may be uploaded from."
+            )
+        base = Path(upload_dir).expanduser().resolve()
+        max_upload = int(self.config.get("max_upload_bytes", 10_000_000))
+        file_fields = set(tool.get("file_fields", []))
+        boundary = "specleash-" + hashlib.sha256(os.urandom(16)).hexdigest()[:24]
+        chunks: list[bytes] = []
+        for field_name, value in fields.items():
+            if field_name in file_fields:
+                candidate = (base / str(value)).resolve()
+                if base != candidate and base not in candidate.parents:
+                    raise ServerError(f"File '{value}' is outside the upload directory.")
+                if not candidate.is_file():
+                    raise ServerError(f"File '{value}' not found in the upload directory.")
+                data = candidate.read_bytes()
+                if len(data) > max_upload:
+                    raise ServerError(f"File '{value}' exceeds the upload size limit of {max_upload} bytes.")
+                mime = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+                chunks.append(
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{field_name}"; filename="{candidate.name}"\r\n'
+                    f"Content-Type: {mime}\r\n\r\n".encode("utf-8") + data + b"\r\n"
+                )
+            else:
+                text_value = value if isinstance(value, str) else json.dumps(value)
+                chunks.append(
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+                    f"{text_value}\r\n".encode("utf-8")
+                )
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
     def _tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
@@ -503,42 +681,41 @@ class GeneratedServer:
             }
             return {"content": [{"type": "text", "text": json.dumps(summary, indent=2)}], "isError": False}
 
-        destination_problem = self._check_destination_allowed()
-        if destination_problem:
+        pinned_ip, destination_problem = self._resolve_pinned()
+        if destination_problem or not pinned_ip:
             self._audit_log(name, tool, 0, outcome="destination_blocked")
-            return {"content": [{"type": "text", "text": destination_problem}], "isError": True}
+            return {"content": [{"type": "text", "text": destination_problem or "Destination blocked."}], "isError": True}
 
         timeout = min(float(self.config.get("timeout_seconds", 20)), 60.0)
         max_bytes = int(self.config.get("max_response_bytes", 1_000_000))
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
-
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-                return None
-
-        opener = urllib.request.build_opener(
-            NoRedirect(),
-            urllib.request.HTTPSHandler(context=self._tls_context()),
-        )
-        status: int
-        raw: bytes
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                status = response.status
-                raw = response.read(max_bytes + 1)
-        except urllib.error.HTTPError as exc:
-            status = exc.code
+        opener = self._pinned_opener(pinned_ip)
+        status = 0
+        raw = b""
+        for attempt in range(2):
+            request = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                raw = exc.read(max_bytes + 1)
-            except Exception:
-                raw = b""
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            _log(f"{name} {method} {tool['path']} -> network error")
-            self._audit_log(name, tool, 0, outcome="network_error")
-            return {
-                "content": [{"type": "text", "text": self._redact(f"Request failed: {exc}", secret)}],
-                "isError": True,
-            }
+                with opener.open(request, timeout=timeout) as response:
+                    status = response.status
+                    raw = response.read(max_bytes + 1)
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                try:
+                    raw = exc.read(max_bytes + 1)
+                except Exception:
+                    raw = b""
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                _log(f"{name} {method} {tool['path']} -> network error")
+                self._audit_log(name, tool, 0, outcome="network_error")
+                return {
+                    "content": [{"type": "text", "text": self._redact(f"Request failed: {exc}", secret)}],
+                    "isError": True,
+                }
+            # One retry with a fresh OAuth access token on 401.
+            if status == 401 and attempt == 0 and self._oauth_cache.get("token"):
+                self._oauth_cache = {}
+                url, headers, body, secret = self._build_request(tool, arguments)
+                continue
+            break
 
         truncated = len(raw) > max_bytes
         text = raw[:max_bytes].decode("utf-8", errors="replace")
@@ -546,19 +723,55 @@ class GeneratedServer:
         _log(f"{name} {method} {tool['path']} -> {status}")
         self._audit_log(name, tool, status)
 
-        try:
-            parsed_body: Any = json.loads(text) if text.strip() else None
-            rendered = json.dumps({"status": status, "body": parsed_body}, indent=2)
-        except json.JSONDecodeError:
-            rendered = json.dumps({"status": status, "body_text": text}, indent=2)
-        if truncated:
-            rendered += f"\n[response truncated at {max_bytes} bytes]"
+        rendered = self._render_response(status, text, truncated, max_bytes)
         if 300 <= status < 400:
             rendered += "\n[redirect not followed: SpecLeash never forwards credentials across hosts]"
         return {
             "content": [{"type": "text", "text": rendered}],
             "isError": status >= 400,
         }
+
+    @staticmethod
+    def _render_response(status: int, text: str, truncated: bool, max_bytes: int) -> str:
+        """Render a response, with a clean envelope when it was truncated.
+
+        Cutting JSON mid-object confuses models into hallucinating the rest.
+        Arrays are sliced at element boundaries and the envelope says how
+        to paginate instead.
+        """
+        if not truncated:
+            try:
+                parsed_body: Any = json.loads(text) if text.strip() else None
+                return json.dumps({"status": status, "body": parsed_body}, indent=2)
+            except json.JSONDecodeError:
+                return json.dumps({"status": status, "body_text": text}, indent=2)
+        envelope: dict[str, Any] = {
+            "_specleash_truncated": True,
+            "bytes_shown": max_bytes,
+            "hint": "Response exceeded the size cap. Use limit/offset or filter parameters to paginate; do not assume the missing data.",
+        }
+        # Try to recover complete leading elements from a truncated array.
+        stripped = text.lstrip()
+        if stripped.startswith("["):
+            recovered: list[Any] = []
+            decoder = json.JSONDecoder()
+            index = stripped.index("[") + 1
+            while index < len(stripped):
+                while index < len(stripped) and stripped[index] in " \t\r\n,":
+                    index += 1
+                if index >= len(stripped) or stripped[index] == "]":
+                    break
+                try:
+                    value, end = decoder.raw_decode(stripped, index)
+                except json.JSONDecodeError:
+                    break
+                recovered.append(value)
+                index = end
+            envelope["showing"] = len(recovered)
+            return json.dumps({"status": status, "body": recovered, **envelope}, indent=2)
+        cut = max(text.rfind("}"), text.rfind("]"), text.rfind("\n"))
+        partial = text[: cut + 1] if cut > 0 else text
+        return json.dumps({"status": status, "body_text_partial": partial, **envelope}, indent=2)
 
     def _audit_log(self, name: str, tool: dict[str, Any], status: int, outcome: str = "completed") -> None:
         """Append a hash-chained audit record. Arguments and secrets never logged."""
