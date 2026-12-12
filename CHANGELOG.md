@@ -1,0 +1,42 @@
+# Changelog
+
+## 0.2.0 (unreleased)
+
+Security and enterprise hardening, still CLI-only.
+
+- Policy as code: `--policy` on audit and generate enforces allowed tiers,
+  host allowlists, https, auth, banned tags and patterns, budgets, rate
+  limits and private-network rules. Violations exit non-zero for CI.
+- Approvals with expiry for non-read tools, enforced at generation and at
+  call time.
+- Two-key runtime gate: non-read tools need `SPECLEASH_ALLOW_NON_READ=1`,
+  payment and destructive tools also need `SPECLEASH_ALLOW_HIGH_RISK=1`.
+- `specleash diff` CI gate for spec updates that escalate risk.
+- SARIF audit output for GitHub code scanning.
+- Hash-chained audit log with `specleash verify-log`.
+- Provenance record in every generated folder, reproducible timestamps via
+  `SOURCE_DATE_EPOCH`.
+- Secret-file credentials with permission checks, custom CA bundles,
+  mutual TLS, TLS 1.2 floor.
+- Private-network destination blocking, rate limiting, secret-in-arguments
+  refusal, broader secret-shape redaction, strict config validation.
+- Per-tool classification reasons for security review.
+- Threat model with OWASP MCP Top 10 mapping, enterprise guide, CodeQL and
+  Bandit in CI.
+
+## 0.1.0 (unreleased)
+
+First alpha.
+
+- `specleash audit`: classify every operation in an OpenAPI 3.0/3.1 or
+  Swagger 2.0 document into read, write, sensitive, admin, payment and
+  destructive tiers, with warnings for poisoned descriptions, duplicate
+  operationIds, deprecated endpoints, credential-shaped parameters, missing
+  descriptions, unsupported auth and oversized tool lists.
+- `specleash generate`: produce a standalone local MCP server (Python
+  standard library only) with read-only tools enabled by default, a tool
+  budget that refuses huge tool lists, environment-variable credentials,
+  hash-pinned tool definitions, redirect refusal, argument validation,
+  response caps and secret redaction.
+- `specleash verify`: check a generated folder against its lock file.
+- `specleash serve`: run a generated server over stdio.
