@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Smoke test the CLI on the example spec
+        run: |
+          python3 -m specleash audit examples/messy-api.json
+          python3 -m specleash generate examples/messy-api.json --out /tmp/messy-mcp
+          python3 -m specleash verify /tmp/messy-mcp
