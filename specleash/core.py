@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -1022,7 +1022,7 @@ def render_audit(report: dict[str, Any], max_warnings: int = 25) -> str:
 GENERATED_FILES = (
     "server.py", "specleash.config.json", "tools.manifest.json",
     "spec.snapshot.json", "specleash.lock.json", "provenance.json",
-    "approval.json", "README.md", "mcp-client.example.json", ".gitignore",
+    "approval.json", "aibom.json", "README.md", "mcp-client.example.json", ".gitignore",
 )
 
 
@@ -1289,6 +1289,8 @@ def generate_server(
         "require_approval_for_non_read": require_approval,
         "upload_dir": "",
         "max_upload_bytes": int(policy.get("max_upload_bytes", 10_000_000)) if policy else 10_000_000,
+        "argument_constraints": (policy or {}).get("argument_constraints", {}),
+        "response_fields": (policy or {}).get("response_fields", {}),
         "tls": {},
     }
     manifest = {
@@ -1320,6 +1322,43 @@ def generate_server(
         "auth_type": config_auth.get("type", "none"),
         "enabled_tools": sorted(enabled_names),
         "non_read_enabled": [tool["name"] for tool in non_read_enabled],
+    }
+    aibom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "timestamp": generated_at,
+            "tools": [{"vendor": "SpecLeash", "name": "specleash", "version": __version__}],
+            "component": {
+                "type": "application",
+                "name": f"{server_slug}-mcp",
+                "properties": [
+                    {"name": "specleash:base_url", "value": final_base},
+                    {"name": "specleash:spec_sha256", "value": lock["spec_sha256"]},
+                    {"name": "specleash:auth_type", "value": str(config_auth.get("type", "none"))},
+                ],
+            },
+        },
+        "components": [
+            {
+                "type": "machine-learning-model" if False else "library",
+                "name": tool["name"],
+                "properties": [
+                    {"name": "specleash:tier", "value": tool["tier"]},
+                    {"name": "specleash:method", "value": tool["method"]},
+                    {"name": "specleash:path", "value": tool["path"]},
+                    {"name": "specleash:enabled", "value": str(tool["name"] in enabled_names).lower()},
+                    {"name": "specleash:confidence", "value": str(tool.get("confidence", "medium"))},
+                ],
+            }
+            for tool in tools
+        ],
+        "services": [{
+            "name": server_name,
+            "endpoints": [final_base],
+            "authenticated": config_auth.get("type", "none") != "none",
+        }],
     }
 
     runtime_source = Path(__file__).with_name("runtime.py").read_text(encoding="utf-8")
@@ -1361,6 +1400,7 @@ def generate_server(
         "spec.snapshot.json": json.dumps(spec, indent=2) + "\n",
         "specleash.lock.json": json.dumps(lock, indent=2) + "\n",
         "provenance.json": json.dumps(provenance, indent=2) + "\n",
+        "aibom.json": json.dumps(aibom, indent=2) + "\n",
         "README.md": _generated_readme(server_name, out.resolve(), config, enabled_tools, tools, source),
         "mcp-client.example.json": json.dumps(client_example, indent=2) + "\n",
         ".gitignore": ".env\n*.log\n__pycache__/\n",
@@ -1465,6 +1505,7 @@ POLICY_KEYS = {
     "banned_tags", "banned_tool_patterns", "allow_private_network",
     "require_approval_for_non_read", "max_response_bytes",
     "rate_limit_per_minute", "tool_tier_overrides", "max_upload_bytes",
+    "argument_constraints", "response_fields",
 }
 
 RISK_RANK = {"read": 0, "write": 1, "sensitive": 2, "admin": 3, "payment": 4, "destructive": 5}
@@ -1700,6 +1741,41 @@ def diff_against_generated(
         "new_high_risk": new_high_risk,
         "escalations": escalations,
     }
+
+
+def replay_audit_log(log_path: str | Path, directory: str | Path) -> dict[str, Any]:
+    """Check recorded tool calls still work against a generated server.
+
+    Audit logs deliberately contain no arguments, so replay is a dry-run
+    compatibility check: every recorded tool must still exist, still be
+    enabled, and not have escalated tier since it was recorded.
+    """
+    manifest = json.loads((Path(directory) / "tools.manifest.json").read_text(encoding="utf-8"))
+    config = json.loads((Path(directory) / "specleash.config.json").read_text(encoding="utf-8"))
+    tools = {tool["name"]: tool for tool in manifest.get("tools", [])}
+    enabled = set(config.get("enabled_tools", []))
+    problems: list[str] = []
+    checked = 0
+    seen: set[str] = set()
+    for line in Path(log_path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        name = record.get("tool")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        checked += 1
+        tool = tools.get(name)
+        if tool is None:
+            problems.append(f"{name}: recorded in audit log but missing from the new server")
+            continue
+        if name not in enabled:
+            problems.append(f"{name}: recorded in audit log but disabled in the new server")
+        recorded_tier = record.get("tier")
+        if recorded_tier and RISK_RANK.get(tool["tier"], 0) > RISK_RANK.get(recorded_tier, 0):
+            problems.append(f"{name}: tier escalated {recorded_tier} -> {tool['tier']} since recording")
+    return {"checked_tools": checked, "problems": problems, "ok": not problems}
 
 
 def verify_audit_log(path: str | Path) -> dict[str, Any]:
