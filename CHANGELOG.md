@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0
+
+Protocol alignment, runtime guardrails and governance.
+
+- MCP tool annotations carry a tier title alongside readOnly, destructive,
+  idempotent and openWorld hints, so clients can prompt natively.
+- Argument guardrails from policy: per-argument regex allowlists, numeric
+  caps and floors, length limits and value allowlists, enforced before
+  any HTTP call.
+- Response field projection from policy (`response_fields`) strips
+  unneeded fields before they reach the model; pagination hints
+  (next_cursor, Link rel=next and friends) are normalised into a
+  `_pagination` key.
+- Every API response carries an untrusted-data boundary marker against
+  second-order prompt injection.
+- CycloneDX 1.6 `aibom.json` in every generated folder for AI-BOM and
+  compliance scanners.
+- W3C `traceparent` from request `_meta` is validated and forwarded to
+  the API for trace correlation.
+- `specleash triage` walks low/medium-confidence tools and writes a
+  policy file; `specleash replay` dry-runs an audit log against a new
+  generated server to catch broken workflows before deploy.
+- OAuth refresh serialised with a lock (rotating refresh tokens are
+  single-use); upload reads are size-checked before reading; audit-log
+  tail reads are bounded; symlink escapes from `upload_dir` refused via
+  canonical path resolution.
+
 ## 0.3.0
 
 Audit-driven hardening and friction removal.
