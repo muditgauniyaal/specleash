@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 300" role="img" aria-label="SpecLeash">
+  <g transform="translate(10,10) scale(0.546875)">
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#0B1220"/>
+  <path d="M 392 150 A 158 158 0 1 0 406 330" fill="none" stroke="#F59E0B" stroke-width="36" stroke-linecap="round"/>
+  <circle cx="406" cy="140" r="34" fill="none" stroke="#F59E0B" stroke-width="30"/>
+  <rect x="196" y="140" width="128" height="216" rx="18" fill="#F8FAFC"/>
+  <path d="M 282 140 L 324 182 L 282 182 Z" fill="#CBD5E1"/>
+  <rect x="220" y="216" width="80" height="16" rx="8" fill="#0B1220"/>
+  <rect x="220" y="252" width="58" height="16" rx="8" fill="#64748B"/>
+  <rect x="220" y="288" width="70" height="16" rx="8" fill="#64748B"/>
+  <circle cx="324" cy="356" r="42" fill="#F59E0B" stroke="#0B1220" stroke-width="12"/>
+  <circle cx="324" cy="348" r="11" fill="#0B1220"/>
+  <rect x="317" y="354" width="14" height="24" rx="7" fill="#0B1220"/>
+</g>
+  <text x="330" y="150" font-family="Inter, Helvetica, Arial, sans-serif" font-size="92" font-weight="800" letter-spacing="-2" fill="#F8FAFC">Spec<tspan fill="#F59E0B">Leash</tspan></text>
+  <text x="334" y="212" font-family="Inter, Helvetica, Arial, sans-serif" font-size="34" font-weight="500" fill="#94A3B8">OpenAPI to MCP, safe by default</text>
+</svg>
