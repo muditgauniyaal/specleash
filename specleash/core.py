@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -639,6 +639,47 @@ def _extract_body(
     return sanitise_schema(spec, schema, warnings, context), bool(request_body.get("required")), flags
 
 
+def _schema_poisoned(node: Any, depth: int = 0) -> bool:
+    if depth > 14:
+        return False
+    if isinstance(node, str):
+        return len(node) >= 12 and injection_like(node)
+    if isinstance(node, dict):
+        return any(
+            _schema_poisoned(key, depth + 1) or _schema_poisoned(value, depth + 1)
+            for key, value in node.items()
+        )
+    if isinstance(node, list):
+        return any(_schema_poisoned(item, depth + 1) for item in node)
+    return False
+
+
+def _extract_output_schema(
+    spec: dict[str, Any], operation: dict[str, Any],
+    warnings: list[dict[str, str]], context: str,
+) -> dict[str, Any] | None:
+    responses = operation.get("responses")
+    if not isinstance(responses, dict):
+        return None
+    for status in ("200", "201", "202", "204", "default"):
+        response = resolve_ref(spec, responses.get(status))
+        if not isinstance(response, dict):
+            continue
+        content = response.get("content")
+        if not isinstance(content, dict):
+            continue
+        for media_type, media in content.items():
+            if media_type == "application/json" or media_type.endswith("+json"):
+                schema = media.get("schema") if isinstance(media, dict) else None
+                if isinstance(schema, dict):
+                    cleaned = sanitise_schema(spec, schema, warnings, f"{context} response")
+                    if cleaned.get("type") == "object" or "properties" in cleaned:
+                        cleaned.setdefault("type", "object")
+                        return cleaned
+                    return {"type": "object", "properties": {"result": cleaned}}
+    return None
+
+
 def extract_tools(
     spec: dict[str, Any],
     include_tags: list[str] | None = None,
@@ -778,6 +819,17 @@ def extract_tools(
                 warnings.append({"code": "large_schema", "detail": f"{context}: input schema is very large and will cost model context on every call."})
                 flags.append("large_schema")
 
+            output_schema = _extract_output_schema(spec, operation, warnings, context)
+            # Schema-wide poisoning scan: injections hide in enum labels,
+            # defaults, examples and titles, not only descriptions.
+            poisoned = _schema_poisoned(input_schema) or _schema_poisoned(output_schema or {})
+            if poisoned:
+                flags = sorted(set(flags) | {"injection_like_description"})
+                warnings.append({
+                    "code": "schema_poisoning",
+                    "detail": f"{context}: instruction-like text found inside the tool schema; tool disabled by default.",
+                })
+                enabled_by_default = False
             neutral = f"{method.upper()} {path}"
             spec_text = (summary or description).replace("<", "&lt;").replace(">", "&gt;")
             tool_description = neutral + (
@@ -814,6 +866,7 @@ def extract_tools(
                 "flags": flags,
                 "description": clean_text(tool_description, 600),
                 "input_schema": input_schema,
+                "output_schema": output_schema,
                 "mapping": mapping,
                 "enabled_by_default": enabled_by_default,
             })
@@ -1142,6 +1195,72 @@ the credential value.
 """
 
 
+def _sandbox_template(server_name: str, out: Path, base_url: str) -> str:
+    host = urllib.parse.urlparse(base_url).hostname or "api.example.com"
+    return f"""# Sandboxed launch examples for {server_name}
+
+The generated server is stdio-only and never listens on a network port,
+but it still runs with your user's filesystem and network privileges.
+These templates contain it further. Adjust paths and the credential
+environment variable before use; never commit real credentials.
+
+## Linux (bubblewrap)
+
+```bash
+bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \\
+  --ro-bind {out} {out} \\
+  --bind "$HOME/specleash-uploads" "$HOME/specleash-uploads" \\
+  --dev /dev --proc /proc --tmpfs /tmp \\
+  --unshare-all --share-net \\
+  --setenv {server_name.upper().replace(' ', '_')}_API_TOKEN "$TOKEN" \\
+  python3 {out}/server.py
+```
+
+Note: `--share-net` keeps network access for the API call to {host}.
+Pair it with a firewall or egress proxy allowlisting only that host for
+full containment; bubblewrap alone cannot filter by hostname.
+
+## macOS (sandbox-exec)
+
+```bash
+sandbox-exec -p '(version 1)(deny default)(allow process-fork)(allow sysctl-read)
+  (allow file-read* (subpath "/usr") (subpath "{out}"))
+  (allow file-read* file-write* (subpath (string-append (param "HOME") "/specleash-uploads")))
+  (allow network-outbound (remote tcp "*:443"))' \\
+  python3 {out}/server.py
+```
+
+## Docker / Podman
+
+```bash
+docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges \\
+  -v {out}:{out}:ro \\
+  -v "$HOME/specleash-uploads:$HOME/specleash-uploads" \\
+  -e TOKEN \\
+  python:3.12-slim python3 {out}/server.py
+```
+
+Restrict egress to {host} with your container network policy or an
+allowlisting proxy; the flags above contain the filesystem and
+privileges, not the destination.
+"""
+
+
+def _merged_constraints(policy: dict[str, Any] | None) -> dict[str, Any]:
+    """argument_constraints plus the arg_patterns shorthand alias.
+
+    arg_patterns maps tool -> argument -> regex, for the common
+    exfiltration guard: recipient must match the company domain.
+    """
+    merged: dict[str, Any] = {}
+    for tool_name, args in ((policy or {}).get("argument_constraints") or {}).items():
+        merged[tool_name] = {arg: dict(rules) for arg, rules in args.items()}
+    for tool_name, args in ((policy or {}).get("arg_patterns") or {}).items():
+        for arg, pattern in args.items():
+            merged.setdefault(tool_name, {}).setdefault(arg, {})["regex"] = pattern
+    return merged
+
+
 def generate_server(
     spec: dict[str, Any],
     out_dir: str | Path,
@@ -1289,8 +1408,9 @@ def generate_server(
         "require_approval_for_non_read": require_approval,
         "upload_dir": "",
         "max_upload_bytes": int(policy.get("max_upload_bytes", 10_000_000)) if policy else 10_000_000,
-        "argument_constraints": (policy or {}).get("argument_constraints", {}),
+        "argument_constraints": _merged_constraints(policy),
         "response_fields": (policy or {}).get("response_fields", {}),
+        "step_up": (policy or {}).get("step_up", ""),
         "tls": {},
     }
     manifest = {
@@ -1401,6 +1521,7 @@ def generate_server(
         "specleash.lock.json": json.dumps(lock, indent=2) + "\n",
         "provenance.json": json.dumps(provenance, indent=2) + "\n",
         "aibom.json": json.dumps(aibom, indent=2) + "\n",
+        "sandbox.example.md": _sandbox_template(server_name, out.resolve(), final_base),
         "README.md": _generated_readme(server_name, out.resolve(), config, enabled_tools, tools, source),
         "mcp-client.example.json": json.dumps(client_example, indent=2) + "\n",
         ".gitignore": ".env\n*.log\n__pycache__/\n",
@@ -1505,7 +1626,7 @@ POLICY_KEYS = {
     "banned_tags", "banned_tool_patterns", "allow_private_network",
     "require_approval_for_non_read", "max_response_bytes",
     "rate_limit_per_minute", "tool_tier_overrides", "max_upload_bytes",
-    "argument_constraints", "response_fields",
+    "argument_constraints", "response_fields", "step_up", "arg_patterns",
 }
 
 RISK_RANK = {"read": 0, "write": 1, "sensitive": 2, "admin": 3, "payment": 4, "destructive": 5}
