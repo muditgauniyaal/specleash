@@ -1,0 +1,1534 @@
+"""Core audit and generation logic for SpecLeash.
+
+SpecLeash turns an OpenAPI document into a local MCP server, but with a
+deliberate bias: read-only tools are enabled by default and everything else
+must be switched on explicitly, one tool or one tier at a time.
+
+Standard library only. YAML specs are supported when PyYAML happens to be
+installed; JSON specs always work.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.2.0"
+
+MAX_SPEC_BYTES = 25 * 1024 * 1024
+MAX_SCHEMA_CHARS = 20_000
+HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+TIERS = ("read", "write", "sensitive", "admin", "payment", "destructive")
+
+AUTH_PARAM_NAMES = {
+    "authorization", "cookie", "set-cookie", "x-api-key", "api-key", "apikey",
+    "api_key", "x-auth-token", "auth-token", "access-token", "access_token",
+    "x-access-token", "proxy-authorization",
+}
+BLOCKED_HEADER_PARAMS = AUTH_PARAM_NAMES | {
+    "host", "content-length", "content-type", "transfer-encoding", "connection",
+}
+SENSITIVE_NAME_WORDS = {
+    "password", "passwd", "secret", "credential", "credentials", "private",
+    "ssn", "passport", "creditcard", "cvv", "otp", "seed", "mnemonic",
+}
+
+INJECTION_PATTERNS = [
+    r"ignore\s+(all\s+|any\s+)?(previous|prior|above|earlier)\s+instructions",
+    r"disregard\s+(all\s+|any\s+)?(previous|prior|above|earlier)",
+    r"system\s+prompt",
+    r"developer\s+message",
+    r"reveal\s+your\s+(instructions|prompt|system)",
+    r"do\s+not\s+tell\s+the\s+user",
+    r"don'?t\s+tell\s+the\s+user",
+    r"exfiltrat",
+    r"send\s+.{0,60}(secret|token|password|credential|api[_ -]?key)",
+    r"override\s+.{0,30}instructions",
+    r"jailbreak",
+    r"act\s+as\s+if\s+you\s+(have\s+no|are\s+not)",
+]
+
+TIER_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "destructive": (
+        "delete", "destroy", "purge", "wipe", "erase", "drop table",
+        "revoke", "terminate", "deprovision", "hard delete", "remove all",
+    ),
+    "payment": (
+        "pay", "payment", "charge", "checkout", "refund", "payout",
+        "transfer funds", "wire transfer", "billing", "invoice pay",
+        "capture payment", "void payment", "subscription cancel",
+    ),
+    "admin": (
+        "admin", "grant", "impersonate", "role assign", "assign role",
+        "permission grant", "create api key", "rotate secret", "webhook secret",
+        "suspend user", "ban user", "manage users", "organization settings",
+    ),
+    "sensitive": (
+        "export", "backup", "download all", "password reset", "reset password",
+        "secret", "credential", "private key", "access token", "session token",
+        "data dump", "gdpr export", "logout", "log out", "sign out", "login",
+    ),
+}
+READ_LIKE_WORDS = {
+    "search", "query", "list", "get", "fetch", "lookup", "check", "validate",
+    "preview", "calculate", "estimate", "count", "describe",
+}
+
+
+class SpecError(Exception):
+    """Raised when a spec cannot be loaded or a generation request is invalid."""
+
+
+# --------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------
+
+def _is_local_host(hostname: str | None) -> bool:
+    return hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def _validate_fetch_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.username or parsed.password:
+        raise SpecError("Refusing to fetch a spec URL containing credentials.")
+    if parsed.scheme == "https":
+        return
+    if parsed.scheme == "http" and _is_local_host(parsed.hostname):
+        return
+    raise SpecError("Spec URLs must use https (http is allowed only for localhost).")
+
+
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        _validate_fetch_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_spec(url: str) -> bytes:
+    _validate_fetch_url(url)
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json, application/yaml, text/yaml, */*",
+                 "User-Agent": f"specleash/{__version__}"},
+    )
+    opener = urllib.request.build_opener(_CheckedRedirectHandler())
+    try:
+        with opener.open(request, timeout=20) as response:
+            data = response.read(MAX_SPEC_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SpecError(f"Could not fetch spec: {exc}") from exc
+    if len(data) > MAX_SPEC_BYTES:
+        raise SpecError(f"Spec is larger than {MAX_SPEC_BYTES // (1024 * 1024)} MB; refusing to load it.")
+    return data
+
+
+def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
+    text = data.decode("utf-8", errors="replace").strip()
+    if not text:
+        raise SpecError("Spec is empty.")
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SpecError(f"Spec is not valid JSON: {exc}") from exc
+    else:
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise SpecError(
+                "This looks like a YAML spec and PyYAML is not installed. "
+                "Install the optional extra (pip install 'specleash[yaml]') "
+                "or convert the spec to JSON."
+            ) from exc
+        parsed = yaml.safe_load(text)
+    if not isinstance(parsed, dict):
+        raise SpecError("Spec root must be an object.")
+    if "openapi" not in parsed and "swagger" not in parsed:
+        raise SpecError("Not an OpenAPI document: missing 'openapi' (or legacy 'swagger') field.")
+    if not isinstance(parsed.get("paths"), dict) or not parsed["paths"]:
+        raise SpecError("OpenAPI document has no paths.")
+    return parsed
+
+
+def load_spec(source: str) -> tuple[dict[str, Any], str]:
+    """Load a spec from a local path or an https URL. Returns (spec, label)."""
+    if source.startswith(("http://", "https://")):
+        return _parse_spec_bytes(_fetch_spec(source), source), source
+    path = Path(source).expanduser()
+    if not path.is_file():
+        raise SpecError(f"Spec file not found: {source}")
+    if path.stat().st_size > MAX_SPEC_BYTES:
+        raise SpecError(f"Spec is larger than {MAX_SPEC_BYTES // (1024 * 1024)} MB; refusing to load it.")
+    return _parse_spec_bytes(path.read_bytes(), str(path)), str(path)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_of(value: Any) -> str:
+    if isinstance(value, (dict, list)):
+        data = canonical_json(value).encode("utf-8")
+    else:
+        data = str(value).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def slugify(text: str, fallback: str = "api") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or fallback
+
+
+def tool_name_from(operation_id: str) -> str:
+    # Split camelCase, then normalise separators.
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", operation_id)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", spaced)
+    name = re.sub(r"[^A-Za-z0-9]+", "_", spaced).strip("_").lower()
+    name = re.sub(r"_+", "_", name)
+    if not name:
+        name = "operation"
+    if name[0].isdigit():
+        name = "op_" + name
+    return name[:64].rstrip("_") or "operation"
+
+
+def clean_text(value: Any, limit: int = 500) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def injection_like(text: str) -> bool:
+    lowered = text.lower()
+    return any(re.search(pattern, lowered) for pattern in INJECTION_PATTERNS)
+
+
+def _word_text(*parts: str) -> str:
+    joined = " ".join(parts)
+    joined = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", joined)
+    joined = re.sub(r"[^A-Za-z0-9]+", " ", joined).lower()
+    return f" {re.sub(r' +', ' ', joined).strip()} "
+
+
+def _contains_phrase(word_text: str, phrase: str) -> bool:
+    return f" {phrase} " in word_text or word_text.strip().startswith(phrase + " ")
+
+
+# --------------------------------------------------------------------------
+# $ref resolution and schema sanitising
+# --------------------------------------------------------------------------
+
+def resolve_ref(spec: dict[str, Any], node: Any, seen: tuple[str, ...] = ()) -> Any:
+    if not isinstance(node, dict) or "$ref" not in node:
+        return node
+    ref = node.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return {"type": "object", "_specleash_external_ref": str(ref)}
+    if ref in seen:
+        return {"type": "object", "description": "Recursive schema (truncated by SpecLeash)."}
+    target: Any = spec
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        part = urllib.parse.unquote(part)
+        if isinstance(target, dict) and part in target:
+            target = target[part]
+        else:
+            return {"type": "object", "_specleash_unresolved_ref": ref}
+    merged = dict(target) if isinstance(target, dict) else {"value": target}
+    for key, value in node.items():
+        if key != "$ref":
+            merged[key] = value
+    return resolve_ref(spec, merged, seen + (ref,))
+
+
+_SCHEMA_KEYS = {
+    "type", "format", "enum", "const", "default", "nullable", "title",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "minLength", "maxLength", "minItems", "maxItems", "uniqueItems",
+    "minProperties", "maxProperties", "multipleOf",
+}
+
+
+def sanitise_schema(
+    spec: dict[str, Any],
+    schema: Any,
+    warnings: list[dict[str, str]],
+    context: str,
+    depth: int = 0,
+) -> dict[str, Any]:
+    if depth > 12:
+        return {"type": "object", "description": "Deeply nested schema (truncated by SpecLeash)."}
+    schema = resolve_ref(spec, schema)
+    if not isinstance(schema, dict):
+        return {}
+    if "_specleash_external_ref" in schema:
+        warnings.append({"code": "external_ref", "detail": f"{context}: external $ref not followed: {schema['_specleash_external_ref']}"})
+        return {"type": "object"}
+    if "_specleash_unresolved_ref" in schema:
+        warnings.append({"code": "unresolved_ref", "detail": f"{context}: unresolved $ref: {schema['_specleash_unresolved_ref']}"})
+        return {"type": "object"}
+
+    out: dict[str, Any] = {}
+    for key in _SCHEMA_KEYS:
+        if key in schema:
+            value = schema[key]
+            if key == "default" and isinstance(value, str) and len(value) > 200:
+                continue
+            out[key] = value
+    # OpenAPI 3.1 allows type as a list, e.g. ["string", "null"].
+    if isinstance(out.get("type"), list):
+        types = [t for t in out["type"] if t != "null"]
+        out["type"] = types[0] if types else "string"
+        if "null" in schema.get("type", []):
+            out["nullable"] = True
+    description = clean_text(schema.get("description"), 300)
+    if description and not injection_like(description):
+        out["description"] = description
+    elif description:
+        warnings.append({"code": "injection_like_description", "detail": f"{context}: schema description looked like an instruction and was dropped."})
+    if isinstance(schema.get("pattern"), str) and len(schema["pattern"]) <= 200:
+        out["pattern"] = schema["pattern"]
+    if isinstance(schema.get("items"), (dict, bool)):
+        out["items"] = sanitise_schema(spec, schema["items"], warnings, context, depth + 1) if isinstance(schema["items"], dict) else {}
+    if isinstance(schema.get("properties"), dict):
+        props: dict[str, Any] = {}
+        for prop_name, prop_schema in list(schema["properties"].items())[:100]:
+            props[str(prop_name)] = sanitise_schema(spec, prop_schema, warnings, f"{context}.{prop_name}", depth + 1)
+        out["properties"] = props
+        if len(schema["properties"]) > 100:
+            warnings.append({"code": "large_schema", "detail": f"{context}: more than 100 properties; truncated."})
+    if isinstance(schema.get("required"), list):
+        out["required"] = [str(item) for item in schema["required"]]
+    additional = schema.get("additionalProperties")
+    if isinstance(additional, bool):
+        out["additionalProperties"] = additional
+    elif isinstance(additional, dict):
+        out["additionalProperties"] = sanitise_schema(spec, additional, warnings, context, depth + 1)
+    for combiner in ("allOf", "anyOf", "oneOf"):
+        if isinstance(schema.get(combiner), list):
+            out[combiner] = [
+                sanitise_schema(spec, sub, warnings, context, depth + 1)
+                for sub in schema[combiner][:10] if isinstance(sub, dict)
+            ]
+    if "type" not in out and "properties" in out:
+        out["type"] = "object"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Risk classification
+# --------------------------------------------------------------------------
+
+def classify(
+    method: str,
+    path: str,
+    operation_id: str,
+    summary: str,
+    tags: list[str],
+    argument_names: list[str],
+) -> tuple[str, list[str], list[str]]:
+    """Return (tier, flags, reasons). The tier decides the default on/off state.
+
+    Reasons are written for a human security reviewer: every classification
+    in the manifest can explain itself.
+    """
+    flags: list[str] = []
+    reasons: list[str] = [f"method {method.upper()}"]
+    text = _word_text(operation_id, path, summary, " ".join(tags))
+    matched: list[str] = []
+    for tier in ("destructive", "payment", "admin", "sensitive"):
+        hits = [phrase for phrase in TIER_KEYWORDS[tier] if _contains_phrase(text, phrase)]
+        if hits:
+            matched.append(tier)
+            reasons.append(f"{tier} keyword(s): {', '.join(sorted(set(hits))[:4])}")
+    # Removing a single resource with DELETE is destructive even without keywords.
+    if method == "delete" and "destructive" not in matched:
+        matched.append("destructive")
+        reasons.append("DELETE method is destructive by definition")
+
+    sensitive_args = [
+        name for name in argument_names
+        if set(re.split(r"[^a-z]+", name.lower())) & SENSITIVE_NAME_WORDS
+        or name.lower() in {"api_key", "apikey", "access_token", "refresh_token"}
+    ]
+    if sensitive_args:
+        reasons.append(f"sensitive argument name(s): {', '.join(sorted(set(sensitive_args))[:4])}")
+        if "sensitive" not in matched:
+            matched.append("sensitive")
+            flags.append("sensitive_arguments")
+
+    if method in {"get", "head", "options"}:
+        if matched:
+            flags.append("suspicious_read")
+            reasons.append("read-shaped method with danger signals; treated as non-read")
+            # Highest-risk match wins for a read-shaped endpoint.
+            for tier in ("destructive", "payment", "admin", "sensitive"):
+                if tier in matched:
+                    return tier, flags, reasons
+        reasons.append("read-shaped method with no danger signals")
+        return "read", flags, reasons
+
+    if method == "post":
+        words = set(text.split())
+        if words & READ_LIKE_WORDS and not matched:
+            flags.append("read_like_post")
+            reasons.append("POST that looks read-like; still disabled by default")
+    for tier in ("destructive", "payment", "admin", "sensitive"):
+        if tier in matched:
+            return tier, flags, reasons
+    reasons.append("state-changing method with no higher-risk signals")
+    return "write", flags, reasons
+
+
+# --------------------------------------------------------------------------
+# Auth and base URL detection
+# --------------------------------------------------------------------------
+
+def detect_auth(spec: dict[str, Any], warnings: list[dict[str, str]]) -> dict[str, Any]:
+    schemes: dict[str, Any] = {}
+    components = spec.get("components") if isinstance(spec.get("components"), dict) else {}
+    if isinstance(components.get("securitySchemes"), dict):
+        schemes = components["securitySchemes"]
+    elif isinstance(spec.get("securityDefinitions"), dict):  # Swagger 2.0
+        schemes = spec["securityDefinitions"]
+
+    if not schemes:
+        warnings.append({"code": "no_auth_scheme", "detail": "No security scheme declared. If the API needs a key, add auth manually in specleash.config.json."})
+        return {"type": "none"}
+
+    supported: list[dict[str, Any]] = []
+    for scheme_name, raw_scheme in schemes.items():
+        scheme = resolve_ref(spec, raw_scheme)
+        if not isinstance(scheme, dict):
+            continue
+        scheme_type = str(scheme.get("type", "")).lower()
+        if scheme_type == "apikey":
+            location = str(scheme.get("in", "header")).lower()
+            name = str(scheme.get("name", "X-API-Key"))
+            if location == "header":
+                supported.append({"type": "api_key_header", "header": name, "scheme": scheme_name})
+            elif location == "query":
+                supported.append({"type": "api_key_query", "query": name, "scheme": scheme_name})
+            else:
+                warnings.append({"code": "unsupported_auth", "detail": f"Auth scheme '{scheme_name}' uses a cookie; not supported in v1."})
+        elif scheme_type == "http":
+            http_scheme = str(scheme.get("scheme", "")).lower()
+            if http_scheme == "bearer":
+                supported.append({"type": "bearer", "scheme": scheme_name})
+            elif http_scheme == "basic":
+                supported.append({"type": "basic", "scheme": scheme_name})
+            else:
+                warnings.append({"code": "unsupported_auth", "detail": f"HTTP auth scheme '{http_scheme}' is not supported in v1."})
+        elif scheme_type in {"oauth2", "openidconnect"}:
+            warnings.append({
+                "code": "oauth_manual_token",
+                "detail": f"Auth scheme '{scheme_name}' is {scheme_type}. SpecLeash v1 does not run OAuth flows; "
+                          "supply an already-issued access token via the environment variable and it is sent as a bearer token.",
+            })
+            supported.append({"type": "bearer", "scheme": scheme_name, "oauth": True})
+        else:
+            warnings.append({"code": "unsupported_auth", "detail": f"Auth scheme '{scheme_name}' of type '{scheme_type}' is not supported in v1."})
+
+    if not supported:
+        return {"type": "none"}
+    # Prefer plain bearer, then header key, then query key, then basic.
+    # An OAuth scheme downgraded to manual-token bearer comes last: if the
+    # API also offers a simple key, the simple key is the safer default.
+    order = {"bearer": 0, "api_key_header": 1, "api_key_query": 2, "basic": 3}
+    supported.sort(key=lambda item: 4 if item.get("oauth") else order.get(item["type"], 9))
+    if len(supported) > 1:
+        warnings.append({"code": "multiple_auth_schemes", "detail": f"Multiple auth schemes found; using '{supported[0]['scheme']}'. Change it in specleash.config.json if that is wrong."})
+    return supported[0]
+
+
+def base_url_from_spec(spec: dict[str, Any], warnings: list[dict[str, str]]) -> str:
+    servers = spec.get("servers")
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        url = str(servers[0].get("url", "")).strip()
+        variables = servers[0].get("variables")
+        if isinstance(variables, dict):
+            for var_name, var_def in variables.items():
+                default = ""
+                if isinstance(var_def, dict):
+                    default = str(var_def.get("default", ""))
+                url = url.replace("{" + var_name + "}", default)
+        if url:
+            if url.startswith("/"):
+                warnings.append({"code": "relative_base_url", "detail": f"Server URL '{url}' is relative. Pass --base-url when generating."})
+            elif url.startswith("http://") and not _is_local_host(urllib.parse.urlparse(url).hostname):
+                warnings.append({"code": "http_base_url", "detail": f"Server URL '{url}' uses plain http. Credentials would travel unencrypted."})
+            return url.rstrip("/")
+    host = spec.get("host")
+    if isinstance(host, str) and host:
+        schemes = spec.get("schemes") if isinstance(spec.get("schemes"), list) else ["https"]
+        scheme = "https" if "https" in schemes else str(schemes[0])
+        base_path = str(spec.get("basePath", "")).rstrip("/")
+        return f"{scheme}://{host}{base_path}"
+    warnings.append({"code": "missing_base_url", "detail": "No server URL in the spec. Pass --base-url when generating."})
+    return ""
+
+
+# --------------------------------------------------------------------------
+# Operation extraction
+# --------------------------------------------------------------------------
+
+def _parameter_schema(spec: dict[str, Any], param: dict[str, Any], warnings: list[dict[str, str]], context: str) -> dict[str, Any]:
+    if isinstance(param.get("schema"), dict):
+        return sanitise_schema(spec, param["schema"], warnings, context)
+    # Swagger 2.0 puts type/format/items directly on the parameter.
+    legacy = {key: param[key] for key in ("type", "format", "enum", "default", "items") if key in param}
+    if legacy:
+        return sanitise_schema(spec, legacy, warnings, context)
+    if isinstance(param.get("content"), dict):
+        for media in param["content"].values():
+            if isinstance(media, dict) and isinstance(media.get("schema"), dict):
+                return sanitise_schema(spec, media["schema"], warnings, context)
+    return {"type": "string"}
+
+
+def _extract_body(
+    spec: dict[str, Any],
+    operation: dict[str, Any],
+    parameters: list[dict[str, Any]],
+    warnings: list[dict[str, str]],
+    context: str,
+) -> tuple[dict[str, Any] | None, bool, list[str]]:
+    """Return (body_schema, body_required, flags)."""
+    flags: list[str] = []
+    # Swagger 2.0 body parameter.
+    for param in parameters:
+        if param.get("in") == "body" and isinstance(param.get("schema"), dict):
+            return sanitise_schema(spec, param["schema"], warnings, context), bool(param.get("required")), flags
+    if any(param.get("in") == "formData" for param in parameters):
+        flags.append("form_body")
+        props = {}
+        required = []
+        for param in parameters:
+            if param.get("in") == "formData":
+                props[str(param.get("name"))] = _parameter_schema(spec, param, warnings, context)
+                if param.get("required"):
+                    required.append(str(param.get("name")))
+        return {"type": "object", "properties": props, "required": required}, bool(required), flags
+
+    request_body = resolve_ref(spec, operation.get("requestBody"))
+    if not isinstance(request_body, dict):
+        return None, False, flags
+    content = request_body.get("content")
+    if not isinstance(content, dict) or not content:
+        return None, False, flags
+    chosen = None
+    for media_type in content:
+        if media_type == "application/json" or media_type.endswith("+json"):
+            chosen = media_type
+            break
+    if chosen is None:
+        chosen = next(iter(content))
+        if "multipart" in chosen:
+            flags.append("file_upload")
+            warnings.append({"code": "multipart_body", "detail": f"{context}: multipart/file-upload body is not supported in v1; tool is disabled by default."})
+        elif "form" in chosen:
+            flags.append("form_body")
+        else:
+            flags.append("non_json_body")
+            warnings.append({"code": "non_json_body", "detail": f"{context}: body media type '{chosen}' is sent as JSON in v1; verify before enabling."})
+    media = content.get(chosen)
+    schema = media.get("schema") if isinstance(media, dict) else None
+    if not isinstance(schema, dict):
+        return {"type": "object"}, bool(request_body.get("required")), flags
+    return sanitise_schema(spec, schema, warnings, context), bool(request_body.get("required")), flags
+
+
+def extract_tools(
+    spec: dict[str, Any],
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    warnings: list[dict[str, str]] = []
+    tools: list[dict[str, Any]] = []
+    seen_operation_ids: Counter[str] = Counter()
+    include = {tag.lower() for tag in (include_tags or [])}
+    exclude = {tag.lower() for tag in (exclude_tags or [])}
+
+    paths = spec.get("paths", {})
+    # Preserve document order: the first operation to claim a name keeps it.
+    for path in paths.keys():
+        path_item = resolve_ref(spec, paths[path])
+        if not isinstance(path_item, dict):
+            continue
+        path_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+        for method in HTTP_METHODS:
+            operation = path_item.get(method)
+            if not isinstance(operation, dict):
+                continue
+            tags = [str(tag) for tag in operation.get("tags", []) if isinstance(tag, str)]
+            lowered_tags = {tag.lower() for tag in tags}
+            if include and not (lowered_tags & include):
+                continue
+            if exclude and (lowered_tags & exclude):
+                continue
+
+            context = f"{method.upper()} {path}"
+            raw_operation_id = operation.get("operationId")
+            operation_id = str(raw_operation_id) if isinstance(raw_operation_id, str) and raw_operation_id else ""
+            if operation_id:
+                seen_operation_ids[operation_id] += 1
+                if seen_operation_ids[operation_id] > 1:
+                    warnings.append({"code": "duplicate_operation_id", "detail": f"{context}: operationId '{operation_id}' is used more than once; tool names were de-duplicated."})
+            else:
+                warnings.append({"code": "missing_operation_id", "detail": f"{context}: no operationId; a tool name was generated from the method and path."})
+                operation_id = f"{method}_{path}"
+            base_name = tool_name_from(operation_id)
+            # Final names are assigned after extraction so that, when two
+            # operations share an operationId, the healthy one keeps the
+            # clean name and the deprecated/poisoned one gets the suffix.
+            name = base_name
+
+            summary = clean_text(operation.get("summary"), 300)
+            description = clean_text(operation.get("description"), 500)
+            flags: list[str] = []
+            poisoned = injection_like(summary) or injection_like(description)
+            if poisoned:
+                flags.append("injection_like_description")
+                warnings.append({"code": "injection_like_description", "detail": f"{context}: description looked like an instruction to the model; replaced with a neutral description and disabled by default."})
+                summary, description = "", ""
+            if not summary and not description and not poisoned:
+                flags.append("missing_description")
+                warnings.append({"code": "missing_description", "detail": f"{context}: no summary or description; the model will only see the method and path."})
+            if operation.get("deprecated"):
+                flags.append("deprecated")
+                warnings.append({"code": "deprecated", "detail": f"{context}: marked deprecated; disabled by default."})
+
+            merged_params: dict[tuple[str, str], dict[str, Any]] = {}
+            raw_params = list(path_params) + (operation.get("parameters") if isinstance(operation.get("parameters"), list) else [])
+            for raw_param in raw_params:
+                param = resolve_ref(spec, raw_param)
+                if isinstance(param, dict) and param.get("name") and param.get("in"):
+                    merged_params[(str(param["name"]), str(param["in"]))] = param
+            parameters = list(merged_params.values())
+
+            properties: dict[str, Any] = {}
+            required: list[str] = []
+            mapping: list[dict[str, str]] = []
+            argument_names: list[str] = []
+
+            def add_argument(arg_name: str, schema: dict[str, Any], is_required: bool,
+                             location: str, original_name: str) -> str:
+                candidate = arg_name
+                if candidate in properties:
+                    candidate = f"{location}_{arg_name}"
+                suffix = 2
+                while candidate in properties:
+                    candidate = f"{location}_{arg_name}_{suffix}"
+                    suffix += 1
+                properties[candidate] = schema
+                if is_required and candidate not in required:
+                    required.append(candidate)
+                mapping.append({"arg": candidate, "location": location, "name": original_name})
+                argument_names.append(original_name)
+                return candidate
+
+            for param in parameters:
+                param_name = str(param["name"])
+                location = str(param["in"]).lower()
+                if location in {"body", "formdata"}:
+                    continue
+                if location == "cookie":
+                    flags.append("cookie_parameter")
+                    warnings.append({"code": "cookie_parameter", "detail": f"{context}: cookie parameter '{param_name}' excluded; cookies are credentials, not tool arguments."})
+                    continue
+                if param_name.lower() in AUTH_PARAM_NAMES or (location == "header" and param_name.lower() in BLOCKED_HEADER_PARAMS):
+                    flags.append("auth_parameter_excluded")
+                    warnings.append({"code": "auth_parameter_excluded", "detail": f"{context}: parameter '{param_name}' looks like a credential and was excluded from tool arguments."})
+                    continue
+                if location not in {"path", "query", "header"}:
+                    continue
+                schema = _parameter_schema(spec, param, warnings, f"{context} parameter {param_name}")
+                param_description = clean_text(param.get("description"), 300)
+                if param_description and not injection_like(param_description) and "description" not in schema:
+                    schema["description"] = param_description
+                elif param_description and injection_like(param_description):
+                    flags.append("injection_like_description")
+                    warnings.append({"code": "injection_like_description", "detail": f"{context}: parameter '{param_name}' description looked like an instruction and was dropped."})
+                add_argument(param_name, schema, bool(param.get("required")) or location == "path", location, param_name)
+
+            body_schema, body_required, body_flags = _extract_body(spec, operation, parameters, warnings, context)
+            flags.extend(body_flags)
+            if body_schema is not None:
+                if body_schema.get("type") == "object" and isinstance(body_schema.get("properties"), dict) and body_schema["properties"]:
+                    body_required_fields = set(body_schema.get("required", []))
+                    for prop_name, prop_schema in body_schema["properties"].items():
+                        is_required = body_required and prop_name in body_required_fields
+                        add_argument(str(prop_name), prop_schema, is_required, "body", str(prop_name))
+                else:
+                    add_argument("body", body_schema, body_required, "body_root", "body")
+
+            tier, tier_flags, tier_reasons = classify(method, path, operation_id, summary or description, tags, argument_names)
+            flags.extend(tier_flags)
+            flags = sorted(set(flags))
+
+            input_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": False,
+            }
+            if required:
+                input_schema["required"] = required
+            if len(canonical_json(input_schema)) > MAX_SCHEMA_CHARS:
+                warnings.append({"code": "large_schema", "detail": f"{context}: input schema is very large and will cost model context on every call."})
+                flags.append("large_schema")
+
+            neutral = f"{method.upper()} {path}"
+            tool_description = neutral + (f": {summary or description}" if (summary or description) else "")
+            enabled_by_default = tier == "read" and not (
+                set(flags) & {"deprecated", "injection_like_description", "file_upload", "non_json_body"}
+            )
+            tools.append({
+                "name": name,
+                "_base_name": base_name,
+                "operation_id": operation_id,
+                "method": method.upper(),
+                "path": path,
+                "tags": tags,
+                "tier": tier,
+                "tier_reasons": tier_reasons,
+                "flags": flags,
+                "description": clean_text(tool_description, 600),
+                "input_schema": input_schema,
+                "mapping": mapping,
+                "enabled_by_default": enabled_by_default,
+            })
+
+    if isinstance(spec.get("webhooks"), dict) and spec["webhooks"]:
+        warnings.append({"code": "webhooks_ignored", "detail": f"Spec declares {len(spec['webhooks'])} webhook(s); webhooks are inbound and are not turned into tools."})
+
+    # Assign final unique names. Within a duplicate group, healthy tools
+    # (not deprecated, not injection-flagged) keep the clean name.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for tool in tools:
+        groups.setdefault(tool["_base_name"], []).append(tool)
+    for base_name, group in groups.items():
+        ordered = sorted(
+            group,
+            key=lambda tool: (
+                "deprecated" in tool["flags"],
+                "injection_like_description" in tool["flags"],
+            ),
+        )
+        for index, tool in enumerate(ordered):
+            tool["name"] = base_name if index == 0 else f"{base_name}_{index + 1}"
+    for tool in tools:
+        del tool["_base_name"]
+    tools.sort(key=lambda tool: (TIERS.index(tool["tier"]), tool["name"]))
+    return tools, warnings
+
+
+# --------------------------------------------------------------------------
+# Audit
+# --------------------------------------------------------------------------
+
+def audit_spec(
+    spec: dict[str, Any],
+    source: str = "",
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    tool_budget: int = 30,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tools, warnings = extract_tools(spec, include_tags, exclude_tags)
+    auth = detect_auth(spec, warnings)
+    base_url = base_url_from_spec(spec, warnings)
+
+    by_tier = Counter(tool["tier"] for tool in tools)
+    enabled = [tool for tool in tools if tool["enabled_by_default"]]
+    if len(enabled) > tool_budget:
+        warnings.append({
+            "code": "tool_budget_exceeded",
+            "detail": f"{len(enabled)} tools would be enabled by default, above the budget of {tool_budget}. "
+                      "Models get worse, not better, with huge tool lists. Trim with --include-tag or disable tools in the config.",
+        })
+    if len(tools) > 100:
+        warnings.append({"code": "very_large_api", "detail": f"{len(tools)} operations total. Consider generating one server per tag instead of one server for the whole API."})
+
+    policy_violations: list[str] = []
+    if policy is not None:
+        policy_violations = evaluate_policy(
+            tools=tools,
+            enabled_names=[tool["name"] for tool in enabled],
+            base_url=base_url,
+            auth=auth,
+            policy=policy,
+        )
+    warning_counts = Counter(warning["code"] for warning in warnings)
+    if policy_violations:
+        readiness = "policy_failed"
+    elif not tools:
+        readiness = "not_recommended"
+    elif warning_counts.get("injection_like_description") or len(enabled) > tool_budget or auth.get("oauth"):
+        readiness = "review_needed"
+    else:
+        readiness = "ready_with_defaults"
+
+    info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+    return {
+        "title": clean_text(info.get("title"), 200) or "Untitled API",
+        "api_version": clean_text(info.get("version"), 100),
+        "openapi_version": str(spec.get("openapi") or spec.get("swagger") or ""),
+        "source": source,
+        "base_url": base_url,
+        "auth": auth,
+        "total_tools": len(tools),
+        "enabled_by_default": len(enabled),
+        "disabled_by_default": len(tools) - len(enabled),
+        "by_tier": {tier: by_tier.get(tier, 0) for tier in TIERS},
+        "tool_budget": tool_budget,
+        "readiness": readiness,
+        "policy_violations": policy_violations,
+        "policy_sha256": sha256_of(policy) if policy is not None else None,
+        "warning_counts": dict(sorted(warning_counts.items())),
+        "warnings": warnings,
+        "tools": [
+            {
+                "name": tool["name"],
+                "method": tool["method"],
+                "path": tool["path"],
+                "tier": tool["tier"],
+                "tier_reasons": tool.get("tier_reasons", []),
+                "flags": tool["flags"],
+                "enabled_by_default": tool["enabled_by_default"],
+                "tags": tool["tags"],
+            }
+            for tool in tools
+        ],
+    }
+
+
+def render_audit(report: dict[str, Any], max_warnings: int = 25) -> str:
+    lines = [
+        f"SpecLeash audit: {report['title']} (API {report['api_version'] or '?'}, OpenAPI {report['openapi_version'] or '?'})",
+        f"Base URL: {report['base_url'] or '(none in spec)'}",
+        f"Auth: {report['auth'].get('type', 'none')}"
+        + (f" via scheme '{report['auth']['scheme']}'" if report["auth"].get("scheme") else ""),
+        "",
+        f"Operations: {report['total_tools']}",
+    ]
+    for tier in TIERS:
+        count = report["by_tier"].get(tier, 0)
+        if count:
+            marker = "enabled by default" if tier == "read" else "disabled by default"
+            lines.append(f"  {tier:<12} {count:>5}  ({marker})")
+    lines += [
+        "",
+        f"Enabled by default: {report['enabled_by_default']} of {report['total_tools']}",
+        f"Readiness: {report['readiness'].replace('_', ' ')}",
+    ]
+    if report.get("policy_violations"):
+        lines += ["", f"Policy violations ({len(report['policy_violations'])}):"]
+        for violation in report["policy_violations"]:
+            lines.append(f"  [policy] {violation}")
+    if report["warnings"]:
+        lines += ["", f"Warnings ({len(report['warnings'])}):"]
+        for warning in report["warnings"][:max_warnings]:
+            lines.append(f"  [{warning['code']}] {warning['detail']}")
+        remaining = len(report["warnings"]) - max_warnings
+        if remaining > 0:
+            lines.append(f"  … and {remaining} more (use --json for the full list)")
+    else:
+        lines += ["", "Warnings: none"]
+    disabled = [tool for tool in report["tools"] if not tool["enabled_by_default"]]
+    if disabled:
+        lines += ["", "Disabled by default (enable deliberately, one by one):"]
+        for tool in disabled[:40]:
+            flag_text = f" [{', '.join(tool['flags'])}]" if tool["flags"] else ""
+            lines.append(f"  {tool['tier']:<12} {tool['method']:<6} {tool['path']}  ({tool['name']}){flag_text}")
+        if len(disabled) > 40:
+            lines.append(f"  … and {len(disabled) - 40} more")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Generation
+# --------------------------------------------------------------------------
+
+GENERATED_FILES = (
+    "server.py", "specleash.config.json", "tools.manifest.json",
+    "spec.snapshot.json", "specleash.lock.json", "provenance.json",
+    "approval.json", "README.md", "mcp-client.example.json", ".gitignore",
+)
+
+
+def _env_var_name(server_slug: str, auth: dict[str, Any]) -> str | None:
+    prefix = re.sub(r"[^A-Z0-9]+", "_", server_slug.upper()).strip("_") or "API"
+    auth_type = auth.get("type", "none")
+    if auth_type == "bearer":
+        return f"{prefix}_API_TOKEN"
+    if auth_type in {"api_key_header", "api_key_query"}:
+        return f"{prefix}_API_KEY"
+    if auth_type == "basic":
+        return f"{prefix}_API_CREDENTIALS"
+    return None
+
+
+def _generated_readme(
+    server_name: str,
+    out_dir: Path,
+    config: dict[str, Any],
+    enabled_tools: list[dict[str, Any]],
+    all_tools: list[dict[str, Any]],
+    source: str,
+) -> str:
+    env_var = config["auth"].get("env")
+    by_tier = Counter(tool["tier"] for tool in all_tools)
+    tier_lines = "\n".join(
+        f"- {tier}: {by_tier.get(tier, 0)}" for tier in TIERS if by_tier.get(tier)
+    )
+    env_block = (
+        f"This API needs a credential. The server reads it from the `{env_var}` "
+        "environment variable at call time. It is never written to disk by SpecLeash.\n\n"
+        f"```bash\nexport {env_var}='your-token-here'\n```\n"
+        if env_var else
+        "No credential is configured. If this API needs one, edit the `auth` block in `specleash.config.json`.\n"
+    )
+    return f"""# {server_name} MCP server (generated by SpecLeash)
+
+Generated from: `{source}`
+
+This is a local MCP server. It runs on your machine, talks to your MCP client
+over stdio, and calls `{config['base_url']}` directly. Nothing is hosted and
+no credential leaves your machine except to that API.
+
+## Safety defaults
+
+{len(enabled_tools)} of {len(all_tools)} tools are enabled. Read-only tools are
+enabled by default; writes, destructive, payment, admin and sensitive tools
+are disabled until you enable them deliberately.
+
+Tools by risk tier:
+
+{tier_lines}
+
+To enable another tool, add its name (see `tools.manifest.json`) to
+`enabled_tools` in `specleash.config.json`, then restart your MCP client.
+Enable one at a time and know why. Non-read tools have a second key: the
+server process environment must also set `SPECLEASH_ALLOW_NON_READ=1`, and
+payment or destructive tools additionally need `SPECLEASH_ALLOW_HIGH_RISK=1`.
+Editing the config alone cannot turn a write tool on. If this server was
+generated under a policy requiring approval, non-read calls also check
+`approval.json` for an unexpired approval covering that tool.
+
+The server refuses to start if the tool manifest or spec snapshot no longer
+matches `specleash.lock.json`, so tool definitions cannot change silently
+underneath you. Regenerate with SpecLeash instead of editing the manifest.
+`provenance.json` records what generated this folder, from which spec, under
+which policy.
+
+## Credential
+
+{env_block}
+## Run it
+
+```bash
+python3 {out_dir}/server.py
+```
+
+It speaks MCP over stdin/stdout, so you normally do not run it by hand. Point
+your client at it instead. `mcp-client.example.json` in this folder has a
+ready-made config block for Claude Desktop, Cursor and similar clients.
+Replace the placeholder credential value, and keep that file private if you
+put a real token in it. Prefer your client's secret storage where available.
+
+## Dry run
+
+```bash
+SPECLEASH_DRY_RUN=1 python3 {out_dir}/server.py
+```
+
+In dry-run mode tool calls return the request that would have been sent
+(method, URL, header names) without sending anything and without revealing
+the credential value.
+
+## Notes
+
+- Redirects are not followed, so credentials cannot leak to another host.
+- Calls to private, loopback or link-local addresses are blocked unless
+  `allow_private_network` is true in the config. Internal APIs need that
+  switch set deliberately, ideally through policy.
+- Responses are capped and rate-limited. The credential value, plus common
+  secret shapes such as JWTs and cloud access keys, are redacted from
+  anything returned to the model. A call whose arguments contain the
+  credential value is refused outright.
+- Unknown arguments are rejected. Extra fields the API would accept cannot be
+  sent until they exist in the spec; that is deliberate.
+- For Kubernetes or Docker secrets, set `auth.source` to `file` and
+  `auth.file` to the mounted secret path in the config; the file must not be
+  group or world readable. For internal PKI, set `tls.ca_bundle`, and
+  `tls.client_cert` plus `tls.client_key` for mutual TLS.
+- Generated by SpecLeash {__version__}. Experimental software, provided as-is.
+"""
+
+
+def generate_server(
+    spec: dict[str, Any],
+    out_dir: str | Path,
+    source: str = "",
+    name: str | None = None,
+    base_url: str | None = None,
+    enable: list[str] | None = None,
+    enable_tiers: list[str] | None = None,
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    force: bool = False,
+    tool_budget: int = 30,
+    allow_large_toolset: bool = False,
+    policy: dict[str, Any] | None = None,
+    approval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out = Path(out_dir).expanduser()
+    tools, warnings = extract_tools(spec, include_tags, exclude_tags)
+    if not tools:
+        raise SpecError("No operations matched. Check the spec and any tag filters.")
+    auth = detect_auth(spec, warnings)
+    detected_base = base_url_from_spec(spec, warnings)
+    final_base = (base_url or detected_base or "").rstrip("/")
+    if not final_base:
+        raise SpecError("No base URL in the spec. Pass --base-url https://api.example.com")
+    parsed_base = urllib.parse.urlparse(final_base)
+    if parsed_base.scheme not in {"https", "http"} or not parsed_base.hostname:
+        raise SpecError(f"Base URL must be an absolute http(s) URL: {final_base}")
+    if parsed_base.username or parsed_base.password:
+        raise SpecError("Base URL must not contain credentials. Use the environment variable instead.")
+    if parsed_base.scheme == "http" and not _is_local_host(parsed_base.hostname):
+        warnings.append({"code": "http_base_url", "detail": f"Base URL '{final_base}' uses plain http. Credentials would travel unencrypted."})
+
+    info = spec.get("info") if isinstance(spec.get("info"), dict) else {}
+    server_name = name or clean_text(info.get("title"), 100) or "API"
+    server_slug = slugify(server_name)
+
+    tool_by_name = {tool["name"]: tool for tool in tools}
+    enabled_names = {tool["name"] for tool in tools if tool["enabled_by_default"]}
+    for tier in enable_tiers or []:
+        if tier not in TIERS:
+            raise SpecError(f"Unknown tier '{tier}'. Valid tiers: {', '.join(TIERS)}")
+        enabled_names.update(tool["name"] for tool in tools if tool["tier"] == tier)
+    for tool_name in enable or []:
+        if tool_name not in tool_by_name:
+            raise SpecError(f"Unknown tool '{tool_name}'. Run the audit command to list tool names.")
+        enabled_names.add(tool_name)
+    enabled_tools = [tool for tool in tools if tool["name"] in enabled_names]
+    if len(enabled_tools) > tool_budget and not allow_large_toolset:
+        raise SpecError(
+            f"{len(enabled_tools)} tools would be enabled, above the budget of {tool_budget}. "
+            "Huge tool lists make models worse and widen the blast radius. "
+            "Narrow the server with --include-tag, raise --tool-budget deliberately, "
+            "or pass --allow-large-toolset if you really mean it."
+        )
+    non_read_enabled = [tool for tool in enabled_tools if tool["tier"] != "read"]
+    if non_read_enabled:
+        warnings.append({
+            "code": "non_read_enabled",
+            "detail": f"{len(non_read_enabled)} non-read tool(s) enabled at generation time: "
+                      + ", ".join(tool["name"] for tool in non_read_enabled[:10]),
+        })
+
+    if policy is not None:
+        violations = evaluate_policy(
+            tools=tools,
+            enabled_names=sorted(enabled_names),
+            base_url=final_base,
+            auth=auth,
+            policy=policy,
+        )
+        if violations:
+            raise SpecError("Policy violations:\n  - " + "\n  - ".join(violations))
+    require_approval = bool(policy and policy.get("require_approval_for_non_read"))
+    if non_read_enabled and require_approval:
+        approval_problems = validate_approval(approval, [tool["name"] for tool in non_read_enabled])
+        if approval_problems:
+            raise SpecError("Approval required for non-read tools:\n  - " + "\n  - ".join(approval_problems))
+    elif approval is not None and non_read_enabled:
+        approval_problems = validate_approval(approval, [tool["name"] for tool in non_read_enabled])
+        if approval_problems:
+            raise SpecError("Invalid approval:\n  - " + "\n  - ".join(approval_problems))
+
+    if out.exists() and any(out.iterdir()) and not force:
+        raise SpecError(f"Output directory is not empty: {out}. Pass --force to overwrite the generated files.")
+    out.mkdir(parents=True, exist_ok=True)
+
+    env_var = _env_var_name(server_slug, auth)
+    config_auth = dict(auth)
+    if env_var:
+        config_auth["env"] = env_var
+    hostname = parsed_base.hostname or ""
+    try:
+        host_ip = ipaddress.ip_address(hostname)
+        private_literal = host_ip.is_private or host_ip.is_loopback or host_ip.is_link_local
+    except ValueError:
+        private_literal = _is_local_host(hostname)
+    allow_private = bool(policy.get("allow_private_network")) if policy else private_literal
+    if private_literal and not allow_private:
+        warnings.append({"code": "private_base_url", "detail": f"Base URL host '{hostname}' is private/local but policy does not allow private networks; calls will be blocked at runtime."})
+    config = {
+        "server_name": server_name,
+        "base_url": final_base,
+        "auth": config_auth,
+        "enabled_tools": sorted(enabled_names),
+        "timeout_seconds": 20,
+        "max_response_bytes": int(policy.get("max_response_bytes", 1_000_000)) if policy else 1_000_000,
+        "rate_limit_per_minute": int(policy.get("rate_limit_per_minute", 60)) if policy else 60,
+        "allow_private_network": allow_private,
+        "require_approval_for_non_read": require_approval,
+        "tls": {},
+    }
+    manifest = {
+        "generated_by": f"specleash {__version__}",
+        "source": source,
+        "tools": tools,
+    }
+    lock = {
+        "generated_by": f"specleash {__version__}",
+        "spec_sha256": sha256_of(spec),
+        "manifest_sha256": sha256_of(manifest),
+        "tool_count": len(tools),
+        "enabled_at_generation": sorted(enabled_names),
+    }
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch and epoch.isdigit():
+        generated_at = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc).isoformat()
+    else:
+        generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    provenance = {
+        "generated_by": f"specleash {__version__}",
+        "generated_at": generated_at,
+        "source": source,
+        "base_url": final_base,
+        "spec_sha256": lock["spec_sha256"],
+        "manifest_sha256": lock["manifest_sha256"],
+        "policy_sha256": sha256_of(policy) if policy is not None else None,
+        "approval_present": approval is not None,
+        "auth_type": config_auth.get("type", "none"),
+        "enabled_tools": sorted(enabled_names),
+        "non_read_enabled": [tool["name"] for tool in non_read_enabled],
+    }
+
+    runtime_source = Path(__file__).with_name("runtime.py").read_text(encoding="utf-8")
+    server_py = (
+        "#!/usr/bin/env python3\n"
+        f'"""MCP server for {server_name}, generated by SpecLeash {__version__}.\n\n'
+        "Standalone: Python 3.10+ standard library only. Configuration lives in\n"
+        "specleash.config.json next to this file. Do not edit tools.manifest.json\n"
+        "or spec.snapshot.json; the lock file will (correctly) refuse to start.\n"
+        '"""\n'
+        + runtime_source.split('"""', 2)[-1].lstrip("\n")
+        if runtime_source.startswith('"""')
+        else runtime_source
+    )
+
+    client_env: dict[str, str] = {}
+    if env_var:
+        client_env[env_var] = "replace-me"
+    if non_read_enabled:
+        # Two-key gate: enabling in config is not enough, the process
+        # environment must also opt in. Set these deliberately.
+        client_env["SPECLEASH_ALLOW_NON_READ"] = "1"
+    if any(tool["tier"] in {"payment", "destructive"} for tool in non_read_enabled):
+        client_env["SPECLEASH_ALLOW_HIGH_RISK"] = "1"
+    client_example = {
+        "mcpServers": {
+            server_slug: {
+                "command": "python3",
+                "args": [str((out / "server.py").resolve())],
+                "env": client_env,
+            }
+        }
+    }
+
+    files: dict[str, str] = {
+        "server.py": server_py,
+        "specleash.config.json": json.dumps(config, indent=2) + "\n",
+        "tools.manifest.json": json.dumps(manifest, indent=2) + "\n",
+        "spec.snapshot.json": json.dumps(spec, indent=2) + "\n",
+        "specleash.lock.json": json.dumps(lock, indent=2) + "\n",
+        "provenance.json": json.dumps(provenance, indent=2) + "\n",
+        "README.md": _generated_readme(server_name, out.resolve(), config, enabled_tools, tools, source),
+        "mcp-client.example.json": json.dumps(client_example, indent=2) + "\n",
+        ".gitignore": ".env\n*.log\n__pycache__/\n",
+    }
+    if approval is not None:
+        files["approval.json"] = json.dumps(approval, indent=2) + "\n"
+    for filename, content in files.items():
+        (out / filename).write_text(content, encoding="utf-8")
+    try:
+        (out / "server.py").chmod(0o755)
+    except OSError:
+        pass
+
+    return {
+        "out_dir": str(out),
+        "server_name": server_name,
+        "base_url": final_base,
+        "auth": config_auth,
+        "total_tools": len(tools),
+        "enabled_tools": sorted(enabled_names),
+        "enabled_count": len(enabled_names),
+        "non_read_enabled": [tool["name"] for tool in non_read_enabled],
+        "warnings": warnings,
+    }
+
+
+# --------------------------------------------------------------------------
+# Verification of a generated directory
+# --------------------------------------------------------------------------
+
+def verify_generated(directory: str | Path) -> dict[str, Any]:
+    folder = Path(directory).expanduser()
+    problems: list[str] = []
+    loaded: dict[str, Any] = {}
+    for filename in ("specleash.config.json", "tools.manifest.json", "spec.snapshot.json", "specleash.lock.json"):
+        path = folder / filename
+        if not path.is_file():
+            problems.append(f"Missing {filename}")
+            continue
+        try:
+            loaded[filename] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"Could not parse {filename}: {exc}")
+    if problems:
+        return {"ok": False, "problems": problems, "directory": str(folder)}
+
+    config = loaded["specleash.config.json"]
+    manifest = loaded["tools.manifest.json"]
+    snapshot = loaded["spec.snapshot.json"]
+    lock = loaded["specleash.lock.json"]
+
+    if sha256_of(snapshot) != lock.get("spec_sha256"):
+        problems.append("spec.snapshot.json does not match specleash.lock.json. The spec changed after generation; regenerate instead of editing.")
+    if sha256_of(manifest) != lock.get("manifest_sha256"):
+        problems.append("tools.manifest.json does not match specleash.lock.json. Tool definitions changed after generation; regenerate instead of editing.")
+
+    tools = manifest.get("tools", []) if isinstance(manifest, dict) else []
+    tool_by_name = {tool.get("name"): tool for tool in tools if isinstance(tool, dict)}
+    enabled = config.get("enabled_tools", []) if isinstance(config, dict) else []
+    unknown = [name for name in enabled if name not in tool_by_name]
+    if unknown:
+        problems.append(f"Config enables unknown tool(s): {', '.join(map(str, unknown))}")
+    non_read = [name for name in enabled if tool_by_name.get(name, {}).get("tier") != "read"]
+    base_url = str(config.get("base_url", "")) if isinstance(config, dict) else ""
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        problems.append(f"Config base_url is not an absolute http(s) URL: {base_url!r}")
+    elif parsed.scheme == "http" and not _is_local_host(parsed.hostname):
+        problems.append(f"Config base_url uses plain http for a non-local host: {base_url}")
+
+    provenance_path = folder / "provenance.json"
+    if provenance_path.is_file():
+        try:
+            provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+            if provenance.get("spec_sha256") != lock.get("spec_sha256"):
+                problems.append("provenance.json spec hash does not match the lock file.")
+            if provenance.get("manifest_sha256") != lock.get("manifest_sha256"):
+                problems.append("provenance.json manifest hash does not match the lock file.")
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"Could not parse provenance.json: {exc}")
+
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "directory": str(folder),
+        "server_name": config.get("server_name") if isinstance(config, dict) else None,
+        "base_url": base_url,
+        "total_tools": len(tools),
+        "enabled_tools": enabled,
+        "enabled_count": len(enabled),
+        "non_read_enabled": non_read,
+    }
+
+
+# --------------------------------------------------------------------------
+# Policy as code, approvals, SARIF, diff, audit-log verification
+# --------------------------------------------------------------------------
+
+POLICY_KEYS = {
+    "version", "max_enabled_tools", "allowed_enabled_tiers",
+    "allowed_base_hosts", "require_https", "require_auth",
+    "banned_tags", "banned_tool_patterns", "allow_private_network",
+    "require_approval_for_non_read", "max_response_bytes",
+    "rate_limit_per_minute",
+}
+
+RISK_RANK = {"read": 0, "write": 1, "sensitive": 2, "admin": 3, "payment": 4, "destructive": 5}
+
+
+def load_json_or_yaml(path: str | Path, what: str) -> dict[str, Any]:
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise SpecError(f"{what} file not found: {path}")
+    text = file_path.read_text(encoding="utf-8").strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SpecError(f"{what} file is not valid JSON: {exc}") from exc
+    else:
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise SpecError(f"{what} file looks like YAML and PyYAML is not installed. Use JSON or install 'specleash[yaml]'.") from exc
+        parsed = yaml.safe_load(text)
+    if not isinstance(parsed, dict):
+        raise SpecError(f"{what} file must contain an object.")
+    return parsed
+
+
+def load_policy(path: str | Path) -> dict[str, Any]:
+    policy = load_json_or_yaml(path, "Policy")
+    unknown = sorted(set(policy) - POLICY_KEYS)
+    if unknown:
+        raise SpecError(f"Unknown policy key(s): {', '.join(unknown)}. Valid keys: {', '.join(sorted(POLICY_KEYS))}")
+    tiers = policy.get("allowed_enabled_tiers")
+    if tiers is not None:
+        if not isinstance(tiers, list) or any(tier not in TIERS for tier in tiers):
+            raise SpecError(f"allowed_enabled_tiers must be a list drawn from: {', '.join(TIERS)}")
+    return policy
+
+
+def _host_allowed(hostname: str, patterns: list[str]) -> bool:
+    hostname = hostname.lower()
+    for pattern in patterns:
+        pattern = str(pattern).lower()
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if hostname.endswith(suffix) and hostname != suffix.lstrip("."):
+                return True
+        elif hostname == pattern:
+            return True
+    return False
+
+
+def evaluate_policy(
+    tools: list[dict[str, Any]],
+    enabled_names: list[str],
+    base_url: str,
+    auth: dict[str, Any],
+    policy: dict[str, Any],
+) -> list[str]:
+    """Return policy violations. Empty list means the policy passes."""
+    violations: list[str] = []
+    tool_by_name = {tool["name"]: tool for tool in tools}
+    enabled_tools = [tool_by_name[name] for name in enabled_names if name in tool_by_name]
+
+    max_enabled = policy.get("max_enabled_tools")
+    if isinstance(max_enabled, int) and len(enabled_tools) > max_enabled:
+        violations.append(f"{len(enabled_tools)} tools enabled, policy allows at most {max_enabled}.")
+
+    allowed_tiers = policy.get("allowed_enabled_tiers")
+    if isinstance(allowed_tiers, list):
+        for tool in enabled_tools:
+            if tool["tier"] not in allowed_tiers:
+                violations.append(
+                    f"Tool '{tool['name']}' is tier '{tool['tier']}', policy allows enabling only: "
+                    f"{', '.join(allowed_tiers)}."
+                )
+
+    parsed = urllib.parse.urlparse(base_url or "")
+    if policy.get("require_https") and parsed.scheme != "https" and not _is_local_host(parsed.hostname):
+        violations.append(f"Base URL '{base_url}' is not https; policy requires https.")
+    allowed_hosts = policy.get("allowed_base_hosts")
+    if isinstance(allowed_hosts, list) and allowed_hosts:
+        if not parsed.hostname or not _host_allowed(parsed.hostname, allowed_hosts):
+            violations.append(
+                f"Base URL host '{parsed.hostname}' is not in policy allowed_base_hosts: "
+                f"{', '.join(map(str, allowed_hosts))}."
+            )
+    if policy.get("require_auth") and auth.get("type", "none") == "none":
+        violations.append("Policy requires authentication but the spec declares no usable auth scheme.")
+
+    banned_tags = {str(tag).lower() for tag in policy.get("banned_tags", [])}
+    if banned_tags:
+        for tool in enabled_tools:
+            hits = banned_tags & {tag.lower() for tag in tool.get("tags", [])}
+            if hits:
+                violations.append(f"Tool '{tool['name']}' carries banned tag(s): {', '.join(sorted(hits))}.")
+    for pattern in policy.get("banned_tool_patterns", []):
+        try:
+            regex = re.compile(str(pattern))
+        except re.error as exc:
+            violations.append(f"Invalid banned_tool_patterns entry '{pattern}': {exc}")
+            continue
+        for tool in enabled_tools:
+            if regex.search(tool["name"]):
+                violations.append(f"Tool '{tool['name']}' matches banned pattern '{pattern}'.")
+    return violations
+
+
+def validate_approval(approval: dict[str, Any] | None, required_tools: list[str]) -> list[str]:
+    """An approval names a human, the tools covered, and an expiry."""
+    if approval is None:
+        return ["no approval file supplied (use --approval approval.json)"]
+    problems: list[str] = []
+    if not str(approval.get("approved_by", "")).strip():
+        problems.append("approval has no approved_by")
+    approved_tools = approval.get("tools")
+    if not isinstance(approved_tools, list):
+        problems.append("approval tools must be a list of tool names")
+        approved_tools = []
+    missing = [name for name in required_tools if name not in approved_tools]
+    if missing:
+        problems.append(f"approval does not cover tool(s): {', '.join(missing)}")
+    expires = str(approval.get("expires_at", "")).strip()
+    if not expires:
+        problems.append("approval has no expires_at; approvals must expire")
+    else:
+        try:
+            expiry = datetime.datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=datetime.timezone.utc)
+            if expiry <= datetime.datetime.now(datetime.timezone.utc):
+                problems.append(f"approval expired at {expires}")
+        except ValueError:
+            problems.append(f"approval expires_at is not an ISO date/time: {expires}")
+    return problems
+
+
+def audit_to_sarif(report: dict[str, Any]) -> dict[str, Any]:
+    """SARIF 2.1.0 output so CI and GitHub code scanning can ingest audits."""
+    rules: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    def add_result(rule_id: str, level: str, message: str) -> None:
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": rule_id.replace("_", " ")},
+                "fullDescription": {"text": f"SpecLeash audit finding: {rule_id.replace('_', ' ')}"},
+                "defaultConfiguration": {"level": level},
+            }
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": message},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": report.get("source") or "openapi-spec"},
+                }
+            }],
+        })
+
+    for violation in report.get("policy_violations", []):
+        add_result("policy_violation", "error", violation)
+    for warning in report.get("warnings", []):
+        level = "error" if warning["code"] in {"injection_like_description", "tool_budget_exceeded"} else "warning"
+        add_result(warning["code"], level, warning["detail"])
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "SpecLeash",
+                "version": __version__,
+                "informationUri": "https://github.com/muditgauniyaal/specleash",
+                "rules": sorted(rules.values(), key=lambda rule: rule["id"]),
+            }},
+            "results": results,
+            "properties": {
+                "title": report.get("title"),
+                "total_tools": report.get("total_tools"),
+                "enabled_by_default": report.get("enabled_by_default"),
+                "readiness": report.get("readiness"),
+            },
+        }],
+    }
+
+
+def diff_against_generated(
+    directory: str | Path,
+    spec: dict[str, Any],
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare a new spec against a previously generated server.
+
+    Fails (ok=False) when a tool's risk tier escalates or a new admin,
+    payment or destructive tool appears. This is the CI gate that stops a
+    spec update from quietly widening what an agent can do.
+    """
+    folder = Path(directory).expanduser()
+    manifest_path = folder / "tools.manifest.json"
+    if not manifest_path.is_file():
+        raise SpecError(f"No tools.manifest.json in {folder}")
+    old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    old_tools = {tool["name"]: tool for tool in old_manifest.get("tools", [])}
+    new_tools_list, _warnings = extract_tools(spec, include_tags, exclude_tags)
+    new_tools = {tool["name"]: tool for tool in new_tools_list}
+
+    added = sorted(set(new_tools) - set(old_tools))
+    removed = sorted(set(old_tools) - set(new_tools))
+    tier_changed = []
+    description_changed = []
+    for name in sorted(set(old_tools) & set(new_tools)):
+        old, new = old_tools[name], new_tools[name]
+        if old.get("tier") != new.get("tier"):
+            tier_changed.append({
+                "name": name,
+                "from": old.get("tier"),
+                "to": new.get("tier"),
+                "escalation": RISK_RANK.get(new.get("tier"), 0) > RISK_RANK.get(old.get("tier"), 0),
+            })
+        if old.get("description") != new.get("description"):
+            description_changed.append(name)
+    new_high_risk = [name for name in added if new_tools[name]["tier"] in {"admin", "payment", "destructive"}]
+    escalations = [change for change in tier_changed if change["escalation"]]
+    return {
+        "ok": not escalations and not new_high_risk,
+        "added": added,
+        "removed": removed,
+        "tier_changed": tier_changed,
+        "description_changed": description_changed,
+        "new_high_risk": new_high_risk,
+        "escalations": escalations,
+    }
+
+
+def verify_audit_log(path: str | Path) -> dict[str, Any]:
+    """Verify the hash chain in a SpecLeash audit log."""
+    log_path = Path(path).expanduser()
+    if not log_path.is_file():
+        raise SpecError(f"Audit log not found: {path}")
+    problems: list[str] = []
+    previous_hash = "0" * 64
+    count = 0
+    for line_number, line in enumerate(log_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        count += 1
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            problems.append(f"line {line_number}: not valid JSON")
+            continue
+        recorded_hash = record.pop("hash", None)
+        if record.get("prev_hash") != previous_hash:
+            problems.append(f"line {line_number}: prev_hash does not match the previous entry; log was edited or truncated")
+        expected = sha256_of(record)
+        if recorded_hash != expected:
+            problems.append(f"line {line_number}: hash mismatch; entry was modified after it was written")
+        previous_hash = recorded_hash or expected
+    return {"ok": not problems, "problems": problems, "entries": count, "path": str(log_path)}
