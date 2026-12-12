@@ -42,10 +42,11 @@ in size.
 
 **SSRF and internal-network reach.** Destinations resolving to private,
 loopback, link-local, reserved or multicast addresses are blocked unless
-`allow_private_network` is set deliberately. Known limit: DNS is checked
-at call time but the connection re-resolves, so a fast-changing DNS record
-(rebinding) is not fully excluded. Pin internal APIs by policy host
-allowlist and network controls where that matters.
+`allow_private_network` is set deliberately. The validated address is
+pinned: the connection is forced to that IP while the Host header and TLS
+SNI keep the original hostname, closing the DNS-rebinding gap between
+checking and connecting. The OAuth token endpoint, when refresh is
+configured, is a separate configured https URL and is not pinned.
 
 **Oversized or confusing tool lists.** Generation refuses to enable more
 than the tool budget (30 by default). Huge APIs must be narrowed by tag or
