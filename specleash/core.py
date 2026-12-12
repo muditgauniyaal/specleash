@@ -10,12 +10,15 @@ installed; JSON specs always work.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -216,9 +219,58 @@ def clean_text(value: Any, limit: int = 500) -> str:
     return text
 
 
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ο": "o", "е": "e", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "ⅼ": "l", "０": "0", "１": "1",
+})
+_ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍⁠﻿­"), None)
+
+
+def _normalise_for_detection(text: str) -> str:
+    normalised = unicodedata.normalize("NFKC", text)
+    normalised = normalised.translate(_ZERO_WIDTH)
+    normalised = normalised.translate(_HOMOGLYPHS)
+    normalised = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", normalised)
+    return normalised.lower()
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    length = len(text)
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
 def injection_like(text: str) -> bool:
-    lowered = text.lower()
-    return any(re.search(pattern, lowered) for pattern in INJECTION_PATTERNS)
+    """Detect instruction-like spec text, including obfuscated variants.
+
+    Normalises Unicode, strips zero-width characters, folds common
+    homoglyphs, decodes base64-looking blobs and checks inside them, and
+    flags long high-entropy blocks that have no business in a description.
+    """
+    lowered = _normalise_for_detection(text)
+    if any(re.search(pattern, lowered) for pattern in INJECTION_PATTERNS):
+        return True
+    for candidate in re.findall(r"[A-Za-z0-9+/=_-]{24,}", text):
+        padded = candidate + "=" * (-len(candidate) % 4)
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                decoded = decoder(padded, validate=False).decode("utf-8", errors="ignore")
+            except Exception:
+                continue
+            if decoded and any(
+                re.search(pattern, _normalise_for_detection(decoded))
+                for pattern in INJECTION_PATTERNS
+            ):
+                return True
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) > 120 and _shannon_entropy(compact) > 4.8:
+        return True
+    return False
 
 
 def _word_text(*parts: str) -> str:
@@ -322,7 +374,28 @@ def sanitise_schema(
         out["additionalProperties"] = additional
     elif isinstance(additional, dict):
         out["additionalProperties"] = sanitise_schema(spec, additional, warnings, context, depth + 1)
-    for combiner in ("allOf", "anyOf", "oneOf"):
+    if isinstance(schema.get("allOf"), list):
+        # Merge allOf inheritance into one flat object schema; MCP clients
+        # validate flat schemas far more reliably than composed ones.
+        merged_props: dict[str, Any] = dict(out.get("properties", {}))
+        merged_required: list[str] = list(out.get("required", []))
+        for sub in schema["allOf"][:10]:
+            if not isinstance(sub, dict):
+                continue
+            cleaned = sanitise_schema(spec, sub, warnings, context, depth + 1)
+            for prop_name, prop_schema in cleaned.get("properties", {}).items():
+                merged_props.setdefault(prop_name, prop_schema)
+            for req in cleaned.get("required", []):
+                if req not in merged_required:
+                    merged_required.append(req)
+            for key in ("type", "description"):
+                if key not in out and key in cleaned:
+                    out[key] = cleaned[key]
+        if merged_props:
+            out["properties"] = merged_props
+        if merged_required:
+            out["required"] = merged_required
+    for combiner in ("anyOf", "oneOf"):
         if isinstance(schema.get(combiner), list):
             out[combiner] = [
                 sanitise_schema(spec, sub, warnings, context, depth + 1)
@@ -438,12 +511,22 @@ def detect_auth(spec: dict[str, Any], warnings: list[dict[str, str]]) -> dict[st
             else:
                 warnings.append({"code": "unsupported_auth", "detail": f"HTTP auth scheme '{http_scheme}' is not supported in v1."})
         elif scheme_type in {"oauth2", "openidconnect"}:
+            token_url = ""
+            flows = scheme.get("flows") if isinstance(scheme.get("flows"), dict) else {}
+            for flow in flows.values():
+                if isinstance(flow, dict) and flow.get("tokenUrl"):
+                    token_url = str(flow["tokenUrl"])
+                    break
             warnings.append({
                 "code": "oauth_manual_token",
-                "detail": f"Auth scheme '{scheme_name}' is {scheme_type}. SpecLeash v1 does not run OAuth flows; "
-                          "supply an already-issued access token via the environment variable and it is sent as a bearer token.",
+                "detail": f"Auth scheme '{scheme_name}' is {scheme_type}. Supply an access token via the "
+                          "environment variable, or configure auth.refresh in specleash.config.json with a "
+                          "refresh token and the generated server will renew access tokens itself.",
             })
-            supported.append({"type": "bearer", "scheme": scheme_name, "oauth": True})
+            entry: dict[str, Any] = {"type": "bearer", "scheme": scheme_name, "oauth": True}
+            if token_url:
+                entry["token_url"] = token_url
+            supported.append(entry)
         else:
             warnings.append({"code": "unsupported_auth", "detail": f"Auth scheme '{scheme_name}' of type '{scheme_type}' is not supported in v1."})
 
@@ -543,7 +626,7 @@ def _extract_body(
         chosen = next(iter(content))
         if "multipart" in chosen:
             flags.append("file_upload")
-            warnings.append({"code": "multipart_body", "detail": f"{context}: multipart/file-upload body is not supported in v1; tool is disabled by default."})
+            warnings.append({"code": "multipart_body", "detail": f"{context}: multipart/file-upload body; disabled by default, and when enabled the file must live inside the configured upload_dir."})
         elif "form" in chosen:
             flags.append("form_body")
         else:
@@ -696,10 +779,27 @@ def extract_tools(
                 flags.append("large_schema")
 
             neutral = f"{method.upper()} {path}"
-            tool_description = neutral + (f": {summary or description}" if (summary or description) else "")
+            spec_text = (summary or description).replace("<", "&lt;").replace(">", "&gt;")
+            tool_description = neutral + (
+                f" <untrusted_spec_description>{spec_text}</untrusted_spec_description>"
+                if spec_text else ""
+            )
             enabled_by_default = tier == "read" and not (
                 set(flags) & {"deprecated", "injection_like_description", "file_upload", "non_json_body"}
             )
+            if set(flags) & {"suspicious_read", "read_like_post", "injection_like_description"}:
+                confidence = "low"
+            elif tier != "read" or "sensitive_arguments" in flags:
+                confidence = "medium"
+            else:
+                confidence = "high"
+            file_fields = [
+                prop_name for prop_name, prop_schema in properties.items()
+                if isinstance(prop_schema, dict) and (
+                    prop_schema.get("format") in {"binary", "byte"}
+                    or ("file_upload" in flags and prop_name.lower() in {"file", "upload", "attachment", "image", "document"})
+                )
+            ]
             tools.append({
                 "name": name,
                 "_base_name": base_name,
@@ -709,6 +809,8 @@ def extract_tools(
                 "tags": tags,
                 "tier": tier,
                 "tier_reasons": tier_reasons,
+                "confidence": confidence,
+                "file_fields": file_fields,
                 "flags": flags,
                 "description": clean_text(tool_description, 600),
                 "input_schema": input_schema,
@@ -744,6 +846,48 @@ def extract_tools(
 # Audit
 # --------------------------------------------------------------------------
 
+def apply_tier_overrides(tools: list[dict[str, Any]], overrides: dict[str, Any] | None) -> None:
+    """Human classification overrides, for APIs whose naming lies.
+
+    Heuristics are a seatbelt; when a reviewer knows an endpoint is really
+    a read (POST search) or really destructive (GET reset), the override
+    records that decision in policy instead of in someone's head.
+    """
+    if not overrides:
+        return
+    if not isinstance(overrides, dict):
+        raise SpecError("tool_tier_overrides must be an object mapping tool names to tiers.")
+    by_name = {tool["name"]: tool for tool in tools}
+    for name, tier in overrides.items():
+        if tier not in TIERS:
+            raise SpecError(f"Tier override for '{name}' is '{tier}'; valid tiers: {', '.join(TIERS)}")
+        tool = by_name.get(name)
+        if tool is None:
+            raise SpecError(f"Tier override names unknown tool '{name}'. Run the audit to list tool names.")
+        tool["tier_reasons"] = list(tool.get("tier_reasons", [])) + [
+            f"human override: {tool['tier']} -> {tier}"
+        ]
+        tool["tier"] = tier
+        tool["confidence"] = "override"
+        tool["enabled_by_default"] = tier == "read" and not (
+            set(tool["flags"]) & {"deprecated", "injection_like_description", "file_upload", "non_json_body"}
+        )
+
+
+def trust_search_posts(tools: list[dict[str, Any]]) -> None:
+    """Opt-in: read-like POST search/query/list endpoints become reads."""
+    for tool in tools:
+        if "read_like_post" in tool["flags"] and tool["tier"] == "write":
+            tool["tier"] = "read"
+            tool["confidence"] = "medium"
+            tool["tier_reasons"] = list(tool.get("tier_reasons", [])) + [
+                "trusted read-like POST via --trust-search-posts"
+            ]
+            tool["enabled_by_default"] = not (
+                set(tool["flags"]) & {"deprecated", "injection_like_description", "file_upload", "non_json_body"}
+            )
+
+
 def audit_spec(
     spec: dict[str, Any],
     source: str = "",
@@ -751,8 +895,15 @@ def audit_spec(
     exclude_tags: list[str] | None = None,
     tool_budget: int = 30,
     policy: dict[str, Any] | None = None,
+    tier_overrides: dict[str, Any] | None = None,
+    trust_search: bool = False,
 ) -> dict[str, Any]:
     tools, warnings = extract_tools(spec, include_tags, exclude_tags)
+    if trust_search:
+        trust_search_posts(tools)
+    merged_overrides = dict((policy or {}).get("tool_tier_overrides") or {})
+    merged_overrides.update(tier_overrides or {})
+    apply_tier_overrides(tools, merged_overrides)
     auth = detect_auth(spec, warnings)
     base_url = base_url_from_spec(spec, warnings)
 
@@ -811,6 +962,7 @@ def audit_spec(
                 "path": tool["path"],
                 "tier": tool["tier"],
                 "tier_reasons": tool.get("tier_reasons", []),
+                "confidence": tool.get("confidence", "medium"),
                 "flags": tool["flags"],
                 "enabled_by_default": tool["enabled_by_default"],
                 "tags": tool["tags"],
@@ -980,6 +1132,12 @@ the credential value.
   `auth.file` to the mounted secret path in the config; the file must not be
   group or world readable. For internal PKI, set `tls.ca_bundle`, and
   `tls.client_cert` plus `tls.client_key` for mutual TLS.
+- OAuth APIs: fill in `auth.refresh` (token URL and the client/refresh
+  token environment variables) and the server renews access tokens itself.
+  Legacy auth headers: set `auth.header` plus `auth.template`
+  (for example `Token {{token}}`) or `auth.prefix`.
+- File-upload tools only read from `upload_dir` in the config. Set it to
+  the one directory uploads may come from; anything outside is refused.
 - Generated by SpecLeash {__version__}. Experimental software, provided as-is.
 """
 
@@ -999,9 +1157,18 @@ def generate_server(
     allow_large_toolset: bool = False,
     policy: dict[str, Any] | None = None,
     approval: dict[str, Any] | None = None,
+    tier_overrides: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    trust_search: bool = False,
+    disable: list[str] | None = None,
 ) -> dict[str, Any]:
     out = Path(out_dir).expanduser()
     tools, warnings = extract_tools(spec, include_tags, exclude_tags)
+    if trust_search:
+        trust_search_posts(tools)
+    merged_overrides = dict((policy or {}).get("tool_tier_overrides") or {})
+    merged_overrides.update(tier_overrides or {})
+    apply_tier_overrides(tools, merged_overrides)
     if not tools:
         raise SpecError("No operations matched. Check the spec and any tag filters.")
     auth = detect_auth(spec, warnings)
@@ -1031,6 +1198,24 @@ def generate_server(
         if tool_name not in tool_by_name:
             raise SpecError(f"Unknown tool '{tool_name}'. Run the audit command to list tool names.")
         enabled_names.add(tool_name)
+    profile_name = None
+    if profile is not None:
+        profile_name = str(profile.get("name") or "profile")
+        profile_tools = profile.get("tools")
+        if not isinstance(profile_tools, list) or not profile_tools:
+            raise SpecError("Profile must contain a non-empty 'tools' list.")
+        for tool_name in profile_tools:
+            if tool_name not in tool_by_name:
+                raise SpecError(f"Profile '{profile_name}' names unknown tool '{tool_name}'.")
+            enabled_names.add(tool_name)
+        warnings.append({
+            "code": "profile_enabled",
+            "detail": f"Profile '{profile_name}' enabled {len(profile_tools)} tool(s) as one reviewed workflow bundle.",
+        })
+    for tool_name in disable or []:
+        if tool_name not in tool_by_name:
+            raise SpecError(f"Unknown tool '{tool_name}'. Run the audit command to list tool names.")
+        enabled_names.discard(tool_name)
     enabled_tools = [tool for tool in tools if tool["name"] in enabled_names]
     if len(enabled_tools) > tool_budget and not allow_large_toolset:
         raise SpecError(
@@ -1075,6 +1260,14 @@ def generate_server(
     config_auth = dict(auth)
     if env_var:
         config_auth["env"] = env_var
+    if config_auth.get("oauth"):
+        prefix = re.sub(r"[^A-Z0-9]+", "_", server_slug.upper()).strip("_") or "API"
+        config_auth["refresh"] = {
+            "token_url": config_auth.pop("token_url", ""),
+            "client_id_env": f"{prefix}_OAUTH_CLIENT_ID",
+            "client_secret_env": f"{prefix}_OAUTH_CLIENT_SECRET",
+            "refresh_token_env": f"{prefix}_OAUTH_REFRESH_TOKEN",
+        }
     hostname = parsed_base.hostname or ""
     try:
         host_ip = ipaddress.ip_address(hostname)
@@ -1094,6 +1287,8 @@ def generate_server(
         "rate_limit_per_minute": int(policy.get("rate_limit_per_minute", 60)) if policy else 60,
         "allow_private_network": allow_private,
         "require_approval_for_non_read": require_approval,
+        "upload_dir": "",
+        "max_upload_bytes": int(policy.get("max_upload_bytes", 10_000_000)) if policy else 10_000_000,
         "tls": {},
     }
     manifest = {
@@ -1269,7 +1464,7 @@ POLICY_KEYS = {
     "allowed_base_hosts", "require_https", "require_auth",
     "banned_tags", "banned_tool_patterns", "allow_private_network",
     "require_approval_for_non_read", "max_response_bytes",
-    "rate_limit_per_minute",
+    "rate_limit_per_minute", "tool_tier_overrides", "max_upload_bytes",
 }
 
 RISK_RANK = {"read": 0, "write": 1, "sensitive": 2, "admin": 3, "payment": 4, "destructive": 5}
