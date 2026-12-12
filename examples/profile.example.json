@@ -1,0 +1,1 @@
+{"description":"Reviewed bundle: read widgets and create one when the workflow needs it.","name":"widget-workflow","tools":["list_widgets","create_widget"]}
