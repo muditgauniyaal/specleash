@@ -233,3 +233,9 @@ Alpha, 0.6.0, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).
+
+## Support
+
+SpecLeash is free and open source. If it saved you time and you want to
+leave a tip: [ko-fi.com/muditgauniyaal](https://ko-fi.com/muditgauniyaal).
+No support or maintenance is promised in return.
