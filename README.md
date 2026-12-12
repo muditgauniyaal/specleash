@@ -219,7 +219,7 @@ outcome; never arguments or credentials). Verify it any time with
 python3 -m unittest discover -s tests -v
 ```
 
-51 tests cover classification, policy gates, approvals, the two-key runtime
+52 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
@@ -229,7 +229,7 @@ the tests plus CodeQL and Bandit.
 
 ## Status
 
-Alpha, 0.5.0, experimental. Provided as-is under the MIT license, with no
+Alpha, 0.6.0, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).
