@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- Annotations are stored in tools.manifest.json and the lock file now
+  carries a per-tool hash over the entire serialized tool object (name,
+  description, inputSchema, outputSchema, annotations, tier, mapping).
+  Flipping a hint in a tampered manifest fails verify and refuses
+  startup, naming the tool.
+- Upstream responses are taint-wrapped in explicit
+  `<untrusted_api_response tool="..." status="...">` boundaries in the
+  returned content, on top of the data-boundary marker.
+
 ## 0.5.0
 
 MCP 2026-07-28 alignment, dual-mode.
