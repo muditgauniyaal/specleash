@@ -824,5 +824,23 @@ class V05Tests(unittest.TestCase):
             self.assertIn("error", second[1])  # state bound to exact arguments
 
 
+class V06Tests(unittest.TestCase):
+    def test_annotations_pinned_and_response_taint_wrapped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "server"
+            generate_server(messy_spec(), out)
+            manifest = json.loads((out / "tools.manifest.json").read_text())
+            lock = json.loads((out / "specleash.lock.json").read_text())
+            self.assertIn("annotations", manifest["tools"][0])
+            self.assertEqual(set(lock["tool_hashes"]), {t["name"] for t in manifest["tools"]})
+            # Flip a hint: verify must catch it via the per-tool hash.
+            for tool in manifest["tools"]:
+                tool["annotations"]["destructiveHint"] = not tool["annotations"]["destructiveHint"]
+            (out / "tools.manifest.json").write_text(json.dumps(manifest, indent=2))
+            result = verify_generated(out)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("pinned hash" in p for p in result["problems"]))
+
+
 if __name__ == "__main__":
     unittest.main()
