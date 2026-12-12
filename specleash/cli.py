@@ -19,6 +19,7 @@ from .core import (
     load_policy,
     load_spec,
     render_audit,
+    replay_audit_log,
     verify_audit_log,
     verify_generated,
 )
@@ -98,6 +99,16 @@ def build_parser() -> argparse.ArgumentParser:
     verify_log = sub.add_parser("verify-log", help="Verify the hash chain in a SpecLeash audit log.")
     verify_log.add_argument("log", help="Audit log file written via SPECLEASH_AUDIT_LOG.")
     verify_log.add_argument("--json", action="store_true", help="Print the result as JSON.")
+
+    triage = sub.add_parser("triage", help="Walk low/medium-confidence tools and write a policy file with your decisions.")
+    triage.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    triage.add_argument("--out", default="specleash-policy.json", help="Policy file to write.")
+    _add_tag_filters(triage)
+
+    replay = sub.add_parser("replay", help="Dry-run an audit log against a generated server for compatibility.")
+    replay.add_argument("log", help="Audit log file written via SPECLEASH_AUDIT_LOG.")
+    replay.add_argument("directory", help="Generated server folder to check against.")
+    replay.add_argument("--json", action="store_true", help="Print the result as JSON.")
     return parser
 
 
@@ -252,6 +263,45 @@ def main(argv: list[str] | None = None) -> int:
                 for problem in result["problems"]:
                     print(f"  - {problem}")
             return 0 if result["ok"] else 1
+
+        if args.command == "replay":
+            result = replay_audit_log(args.log, args.directory)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result["ok"]:
+                print(f"OK: {result['checked_tools']} recorded tool(s) still present, enabled, same tier.")
+            else:
+                print("FAILED: recorded workflows would break against this server.")
+                for problem in result["problems"]:
+                    print(f"  - {problem}")
+            return 0 if result["ok"] else 1
+
+        if args.command == "triage":
+            if not sys.stdin.isatty():
+                raise SpecError("triage needs a terminal.")
+            spec, source = load_spec(args.spec)
+            report = audit_spec(spec, source=source,
+                                include_tags=args.include_tag, exclude_tags=args.exclude_tag)
+            queue = [t for t in report["tools"] if t["confidence"] in {"low", "medium"}]
+            print(f"{len(queue)} tool(s) need a human decision. "
+                  "[r]ead [w]rite [s]ensitive [a]dmin [p]ayment [d]estructive [enter] keep [q]uit")
+            overrides: dict[str, str] = {}
+            keys = {"r": "read", "w": "write", "s": "sensitive",
+                    "a": "admin", "p": "payment", "d": "destructive"}
+            for tool in queue:
+                print(f"\n{tool['method']} {tool['path']} ({tool['name']})")
+                print(f"  guessed: {tool['tier']} (confidence {tool['confidence']}) "
+                      f"flags: {', '.join(tool['flags']) or 'none'}")
+                answer = input("  decision: ").strip().lower()
+                if answer == "q":
+                    break
+                if answer in keys and keys[answer] != tool["tier"]:
+                    overrides[tool["name"]] = keys[answer]
+            policy = {"version": 1, "tool_tier_overrides": overrides}
+            Path(args.out).write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote {args.out} with {len(overrides)} override(s). "
+                  f"Use it with: specleash generate <spec> --policy {args.out}")
+            return 0
 
     except SpecError as exc:
         print(f"specleash: error: {exc}", file=sys.stderr)
