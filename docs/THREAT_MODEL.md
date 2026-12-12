@@ -27,6 +27,14 @@ and the tool is disabled by default. Schema and parameter descriptions get
 the same treatment. Classification reasons are recorded per tool so a
 reviewer can see why each tier was assigned.
 
+**Second-order injection in API responses.** A GET endpoint can return
+user-generated content containing instructions to the model. SpecLeash
+cannot sanitise arbitrary API data without destroying it, so every
+response is wrapped with an explicit data-boundary marker stating the
+payload is untrusted data, not instructions. Treat any instruction-like
+text inside API responses as hostile by default; this remains a model and
+client responsibility, and read-only defaults limit the blast radius.
+
 **A spec update quietly widens access.** Generated folders pin the spec
 snapshot and tool manifest by hash; the server refuses to start on a
 mismatch. `specleash diff` fails CI when a tier escalates or a new
