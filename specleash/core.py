@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -1413,6 +1413,17 @@ def generate_server(
         "step_up": (policy or {}).get("step_up", ""),
         "tls": {},
     }
+    for tool in tools:
+        # Annotations are stored in the manifest so the lock hash covers
+        # them: flipping destructiveHint in a tampered manifest breaks
+        # the per-tool hash, not only the whole-manifest hash.
+        tool["annotations"] = {
+            "title": f"{tool['name']} ({tool['tier']})",
+            "readOnlyHint": tool["tier"] == "read",
+            "destructiveHint": tool["tier"] == "destructive",
+            "idempotentHint": tool["method"] in {"GET", "HEAD", "PUT", "DELETE"},
+            "openWorldHint": True,
+        }
     manifest = {
         "generated_by": f"specleash {__version__}",
         "source": source,
@@ -1422,6 +1433,7 @@ def generate_server(
         "generated_by": f"specleash {__version__}",
         "spec_sha256": sha256_of(spec),
         "manifest_sha256": sha256_of(manifest),
+        "tool_hashes": {tool["name"]: sha256_of(tool) for tool in tools},
         "tool_count": len(tools),
         "enabled_at_generation": sorted(enabled_names),
     }
@@ -1577,6 +1589,10 @@ def verify_generated(directory: str | Path) -> dict[str, Any]:
         problems.append("spec.snapshot.json does not match specleash.lock.json. The spec changed after generation; regenerate instead of editing.")
     if sha256_of(manifest) != lock.get("manifest_sha256"):
         problems.append("tools.manifest.json does not match specleash.lock.json. Tool definitions changed after generation; regenerate instead of editing.")
+    for tool in manifest.get("tools", []) if isinstance(manifest, dict) else []:
+        pinned = (lock.get("tool_hashes") or {}).get(tool.get("name"))
+        if pinned is not None and sha256_of(tool) != pinned:
+            problems.append(f"Tool '{tool.get('name')}' does not match its pinned hash (annotations and schemas included).")
 
     tools = manifest.get("tools", []) if isinstance(manifest, dict) else []
     tool_by_name = {tool.get("name"): tool for tool in tools if isinstance(tool, dict)}
