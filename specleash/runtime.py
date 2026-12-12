@@ -53,7 +53,7 @@ META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
 META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 
 CONFIG_KEYS = {
     "server_name", "base_url", "auth", "enabled_tools", "timeout_seconds",
@@ -126,6 +126,13 @@ class GeneratedServer:
                 "tools.manifest.json does not match specleash.lock.json. "
                 "Tool definitions changed after generation; regenerate instead of editing."
             )
+        for tool in self.manifest.get("tools", []):
+            pinned = (lock.get("tool_hashes") or {}).get(tool.get("name"))
+            if pinned is not None and _sha256(tool) != pinned:
+                raise ServerError(
+                    f"Tool '{tool.get('name')}' does not match its pinned hash in "
+                    "specleash.lock.json (annotations and schemas included). Refusing to start."
+                )
         self.tools: dict[str, dict[str, Any]] = {
             tool["name"]: tool for tool in self.manifest.get("tools", [])
         }
@@ -280,7 +287,7 @@ class GeneratedServer:
                 "name": name,
                 "description": tool.get("description", ""),
                 "inputSchema": tool.get("input_schema", {"type": "object", "properties": {}}),
-                "annotations": {
+                "annotations": tool.get("annotations") or {
                     "title": f"{name} ({tier})",
                     "readOnlyHint": tier == "read",
                     "destructiveHint": tier == "destructive",
@@ -918,6 +925,12 @@ class GeneratedServer:
             status, text, truncated, max_bytes,
             fields=fields if isinstance(fields, list) else None,
             response_headers=response_headers,
+        )
+        # Taint-wrap: upstream payloads are data, never instructions,
+        # even when the spec itself was clean (second-order injection).
+        rendered = (
+            f'<untrusted_api_response tool="{name}" status="{status}">\n'
+            f"{rendered}\n</untrusted_api_response>"
         )
         if 300 <= status < 400:
             rendered += "\n[redirect not followed: SpecLeash never forwards credentials across hosts]"
