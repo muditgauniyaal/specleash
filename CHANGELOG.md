@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.0
+
+MCP 2026-07-28 alignment, dual-mode.
+
+- Stateless modern lifecycle alongside the legacy handshake:
+  `server/discover`, per-request `_meta` protocol version validation
+  (unsupported versions get error -32022 with the supported list),
+  `resultType`, serverInfo result metadata, and `ttlMs`/`cacheScope`
+  cache hints on list results. Legacy `initialize` clients keep working.
+- MRTR step-up approval: with policy `"step_up": "mrtr"`, a non-read call
+  without the env keys returns `resultType: "input_required"` with an
+  elicitation confirmation bound by HMAC-sealed requestState to the exact
+  tool and arguments. Approval files are still enforced when policy
+  requires them. `_meta` is treated as untrusted and can never override
+  gates, base URLs or authorization.
+- `outputSchema` extracted from success responses, emitted in
+  tools/list, and covered by the manifest hash lock along with the
+  annotations derived from it.
+- Schema-wide poisoning scan across every string in input and output
+  schemas (enum labels, defaults, examples, titles), not only
+  descriptions.
+- `arg_patterns` policy shorthand for regex argument allowlists.
+- `sandbox.example.md` in every generated folder: bubblewrap,
+  sandbox-exec and Docker/Podman launch templates with honest egress
+  notes.
+
 ## 0.4.0
 
 Protocol alignment, runtime guardrails and governance.
