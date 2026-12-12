@@ -1,0 +1,1 @@
+{"allow_private_network":false,"allowed_base_hosts":["api.example.com","*.example.com"],"allowed_enabled_tiers":["read"],"banned_tags":["internal-admin"],"banned_tool_patterns":["export_.*"],"max_enabled_tools":30,"max_response_bytes":500000,"rate_limit_per_minute":60,"require_approval_for_non_read":true,"require_auth":true,"require_https":true,"version":1}
