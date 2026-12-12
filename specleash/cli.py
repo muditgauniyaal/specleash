@@ -50,6 +50,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Warn when more than this many tools would be enabled (default: 30).")
     audit.add_argument("--fail-on-review", action="store_true",
                        help="Exit non-zero unless readiness is 'ready with defaults'.")
+    audit.add_argument("--tier-override", action="append", default=[], metavar="TOOL=TIER",
+                       help="Override a tool's risk tier after human review (repeatable).")
+    audit.add_argument("--trust-search-posts", action="store_true",
+                       help="Treat read-like POST search/query/list endpoints as reads.")
     _add_tag_filters(audit)
 
     generate = sub.add_parser("generate", help="Generate a local MCP server folder.")
@@ -69,6 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Override the tool budget. You are accepting a huge tool list on purpose.")
     generate.add_argument("--policy", help="Policy file (JSON or YAML). Generation fails on any violation.")
     generate.add_argument("--approval", help="Approval file (JSON or YAML) covering enabled non-read tools, with an expiry.")
+    generate.add_argument("--tier-override", action="append", default=[], metavar="TOOL=TIER",
+                          help="Override a tool's risk tier after human review (repeatable).")
+    generate.add_argument("--profile", help="Profile file (JSON or YAML) naming a reviewed workflow bundle of tools to enable together.")
+    generate.add_argument("--trust-search-posts", action="store_true",
+                          help="Treat read-like POST search/query/list endpoints as reads.")
+    generate.add_argument("--interactive", action="store_true",
+                          help="Pick enabled tools from a numbered list instead of flags.")
     _add_tag_filters(generate)
 
     verify = sub.add_parser("verify", help="Verify a generated server folder against its lock file.")
@@ -90,6 +101,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_overrides(entries: list[str]) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise SpecError(f"Tier override must look like TOOL=TIER, got: {entry}")
+        tool, tier = entry.split("=", 1)
+        overrides[tool.strip()] = tier.strip()
+    return overrides
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -101,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_tags=args.include_tag, exclude_tags=args.exclude_tag,
                 tool_budget=args.tool_budget,
                 policy=policy,
+                tier_overrides=_parse_overrides(args.tier_override),
+                trust_search=args.trust_search_posts,
             )
             output_format = "json" if args.json else args.format
             if output_format == "json":
@@ -117,13 +140,41 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "generate":
             spec, source = load_spec(args.spec)
+            enable = list(args.enable)
+            disable: list[str] = []
+            if args.interactive:
+                if not sys.stdin.isatty():
+                    raise SpecError("--interactive needs a terminal.")
+                report = audit_spec(
+                    spec, source=source,
+                    include_tags=args.include_tag, exclude_tags=args.exclude_tag,
+                    tier_overrides=_parse_overrides(args.tier_override),
+                    trust_search=args.trust_search_posts,
+                )
+                tools = report["tools"]
+                selected = {t["name"] for t in tools if t["enabled_by_default"]}
+                print("Toggle tools by number, comma separated. Blank line when done.")
+                while True:
+                    for index, tool in enumerate(tools, start=1):
+                        mark = "x" if tool["name"] in selected else " "
+                        print(f"[{mark}] {index:>3} {tool['tier']:<12} {tool['method']:<6} {tool['path']} ({tool['name']})")
+                    answer = input("Toggle numbers (blank = generate): ").strip()
+                    if not answer:
+                        break
+                    for part in answer.split(","):
+                        part = part.strip()
+                        if part.isdigit() and 1 <= int(part) <= len(tools):
+                            name = tools[int(part) - 1]["name"]
+                            selected.symmetric_difference_update({name})
+                enable = sorted(selected - {t["name"] for t in tools if t["enabled_by_default"]})
+                disable = [t["name"] for t in tools if t["enabled_by_default"] and t["name"] not in selected]
             summary = generate_server(
                 spec,
                 out_dir=args.out,
                 source=source,
                 name=args.name,
                 base_url=args.base_url,
-                enable=args.enable,
+                enable=enable,
                 enable_tiers=args.enable_tier,
                 include_tags=args.include_tag,
                 exclude_tags=args.exclude_tag,
@@ -132,6 +183,10 @@ def main(argv: list[str] | None = None) -> int:
                 allow_large_toolset=args.allow_large_toolset,
                 policy=load_policy(args.policy) if args.policy else None,
                 approval=load_json_or_yaml(args.approval, "Approval") if args.approval else None,
+                tier_overrides=_parse_overrides(args.tier_override),
+                profile=load_json_or_yaml(args.profile, "Profile") if args.profile else None,
+                trust_search=args.trust_search_posts,
+                disable=disable,
             )
             print(f"Generated {summary['server_name']} MCP server in {summary['out_dir']}")
             print(f"Tools: {summary['enabled_count']} enabled of {summary['total_tools']} total "
