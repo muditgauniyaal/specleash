@@ -126,7 +126,9 @@ and the generated folder.
 - **Platform secrets and internal PKI.** Mounted secret files with
   permission checks, custom CA bundles, and mutual TLS.
 - **Network containment.** Private, loopback and link-local destinations
-  are blocked unless policy explicitly allows internal APIs.
+  are blocked unless policy explicitly allows internal APIs, and the
+  validated IP is pinned for the connection (original Host and TLS SNI
+  preserved) so DNS rebinding cannot swap the destination after the check.
 
 Full guide: [docs/ENTERPRISE.md](docs/ENTERPRISE.md). Threat model and
 OWASP MCP Top 10 mapping: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
@@ -149,12 +151,36 @@ without saying so in its name will look like a read. Read the audit output,
 and wherever the API offers one, use a read-only or least-privilege token.
 That token is the real boundary; SpecLeash is the second layer.
 
+When the naming lies, record the human decision instead of fighting the
+heuristic: `--tier-override search_widgets=read` on audit and generate, or
+`tool_tier_overrides` in the policy file. Every tool also carries a
+classification confidence (high, medium, low, override) in the audit and
+manifest, so reviewers know where to look first. For workflows that need a
+bundle of tools together, `--profile profile.json` enables a named,
+reviewed set in one step instead of tool by tool; see
+`examples/profile.example.json`.
+
+## Auth and uploads
+
+OAuth2 APIs work two ways: supply an access token via the environment
+variable, or set `auth.refresh` in the generated config (token URL plus
+client ID, client secret and refresh token environment variables; the
+skeleton is generated for you when the spec declares OAuth) and the server
+renews access tokens itself, including one retry with a fresh token on a
+401. Mutual TLS and custom CA bundles are supported through the `tls`
+config.
+
+File uploads work, with a leash: multipart tools are disabled by default,
+and when enabled the model names a file that must live inside the one
+`upload_dir` you configure. Paths outside it, including `../` escapes, are
+refused, and uploads are size-capped. An upload tool cannot become a local
+file exfiltration tool.
+
 ## What it does not do
 
 - **No hosted service.** There is no website to paste keys into, by design.
-- **No OAuth flows.** If the API uses OAuth2, supply an already-issued access
-  token via the environment variable; it is sent as a bearer token.
-- **No file uploads.** Multipart bodies are flagged and their tools disabled.
+- **No interactive OAuth login.** There is no browser authorization-code
+  dance; bring a refresh token or an access token.
 - **No GraphQL, gRPC or SOAP.** OpenAPI 3.0/3.1 and Swagger 2.0 only.
 - **No spec, no server.** If an API has no OpenAPI document, write one first.
   SpecLeash will not scrape docs pages and guess.
@@ -193,7 +219,7 @@ outcome; never arguments or credentials). Verify it any time with
 python3 -m unittest discover -s tests -v
 ```
 
-37 tests cover classification, policy gates, approvals, the two-key runtime
+47 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
@@ -203,7 +229,7 @@ the tests plus CodeQL and Bandit.
 
 ## Status
 
-Alpha, 0.2.0, experimental. Provided as-is under the MIT license, with no
+Alpha, 0.3.0, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).
