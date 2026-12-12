@@ -1,1 +1,204 @@
-# specleash
+# SpecLeash
+
+Turn an OpenAPI spec into a local MCP server, safe by default.
+
+> **Disclaimer:** Experimental software, provided "as is" with no warranty.
+> You use it entirely at your own risk. The author holds no responsibility
+> or liability for any damage, data loss, security incident, or other harm
+> arising from its use, including through generated MCP servers. Review
+> every tool you enable and use least-privilege credentials. Full text:
+> [DISCLAIMER.md](DISCLAIMER.md).
+
+Most OpenAPI-to-MCP converters expose every endpoint as a tool. That hands a
+model your delete, payment and admin endpoints along with the harmless reads,
+and buries it in hundreds of tools it cannot choose between reliably.
+
+SpecLeash does the conversion with a leash on:
+
+- **Audit first.** Every operation is classified by risk before anything is
+  generated: read, write, sensitive, admin, payment, destructive.
+- **Read-only by default.** Only read tools are enabled. Everything else is
+  generated but switched off, and you enable it deliberately, one tool at a
+  time.
+- **Tool budget.** Generation refuses to enable more than 30 tools unless you
+  narrow the API by tag or explicitly override. Point it at the GitHub API
+  (1,295 operations, 608 reads) and it will stop you instead of producing a
+  608-tool server.
+- **Poisoned descriptions are caught.** Spec text that looks like an
+  instruction to the model ("ignore previous instructions...") is replaced
+  with a neutral description and the tool is disabled until you review it.
+- **Credentials stay yours.** The generated server reads its token from an
+  environment variable at call time. Nothing is hosted, nothing is uploaded,
+  no key is ever written to disk by SpecLeash.
+- **Pinned tool definitions.** The generated folder carries a hash lock over
+  the spec snapshot and tool manifest. If either changes, the server refuses
+  to start instead of silently serving different tools.
+- **No redirect leaks.** Redirects are never followed, unknown arguments are
+  rejected before any network call, responses are size-capped, and the
+  credential value is redacted if the API echoes it back.
+
+The generated server is a single Python file using only the standard library.
+No dependencies to audit, nothing to install on the machine that runs it.
+
+## Quickstart
+
+Requires Python 3.10+. JSON specs work out of the box; YAML specs need the
+optional `PyYAML` extra.
+
+```bash
+git clone https://github.com/muditgauniyaal/specleash
+cd specleash
+pip install -e .            # or: pip install -e '.[yaml]' for YAML specs
+
+# 1. Audit before you generate anything
+specleash audit https://petstore3.swagger.io/api/v3/openapi.json
+
+# 2. Generate a local MCP server (read-only tools enabled)
+specleash generate https://petstore3.swagger.io/api/v3/openapi.json \
+  --out ./petstore-mcp \
+  --base-url https://petstore3.swagger.io/api/v3
+
+# 3. Verify the generated folder matches its lock file
+specleash verify ./petstore-mcp
+```
+
+Then add the block from `petstore-mcp/mcp-client.example.json` to your MCP
+client (Claude Desktop, Cursor, and similar clients use the same
+`mcpServers` shape), set the credential environment variable it names, and
+restart the client. On the Petstore demo that gives you 6 read tools out of
+19 operations. The deletes, the order placement and the login endpoint stay
+off.
+
+No clone needed for a quick look:
+
+```bash
+python3 -m specleash audit examples/messy-api.json
+```
+
+`examples/messy-api.json` is a deliberately nasty fictional spec: a delete
+over GET, a payment endpoint, an admin grant, a poisoned description,
+duplicate operationIds, a deprecated endpoint and a file upload. The audit
+shows how each one is classified and why it is off by default.
+
+## Enabling a write tool
+
+Review the tool in `tools.manifest.json` inside the generated folder, then
+either regenerate with it enabled:
+
+```bash
+specleash generate ./openapi.json --out ./my-mcp --enable create_widget --force
+```
+
+or add its name to `enabled_tools` in `specleash.config.json` and restart
+your MCP client. Either way, non-read tools need a second key in the server
+process environment, `SPECLEASH_ALLOW_NON_READ=1`, and payment or
+destructive tools need `SPECLEASH_ALLOW_HIGH_RISK=1` on top. A config edit
+alone cannot turn a write tool on. The server logs every enabled non-read
+tool at startup, so there is no quiet way for one to be on.
+
+Enabling a whole tier (`--enable-tier write`) exists, but single tools are
+the point. Prefer them.
+
+## For companies: policy, approvals, CI gates
+
+CLI-only is deliberate. There is no hosted service to approve and no vendor
+holding your keys. A security team reviews a small codebase, a policy file,
+and the generated folder.
+
+- **Policy as code.** `specleash audit --policy policy.json` and
+  `specleash generate --policy policy.json` enforce allowed tiers, host
+  allowlists, https, auth requirements, banned tags and patterns, tool
+  budgets, rate limits and private-network rules. Violations exit non-zero.
+- **Approvals with expiry.** Policy can require an approval file naming a
+  human, the exact non-read tools covered, and an expiry date. Expired
+  approvals fail generation and are rechecked at call time.
+- **Spec change gate.** `specleash diff ./my-mcp ./openapi-new.json` fails
+  when a tool's risk tier escalates or a new high-risk tool appears.
+- **SARIF for CI.** `specleash audit --format sarif` feeds GitHub code
+  scanning and other security tooling.
+- **Tamper-evident audit log.** Hash-chained call records, verifiable with
+  `specleash verify-log`. Arguments and credentials are never logged.
+- **Platform secrets and internal PKI.** Mounted secret files with
+  permission checks, custom CA bundles, and mutual TLS.
+- **Network containment.** Private, loopback and link-local destinations
+  are blocked unless policy explicitly allows internal APIs.
+
+Full guide: [docs/ENTERPRISE.md](docs/ENTERPRISE.md). Threat model and
+OWASP MCP Top 10 mapping: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+Example policy and approval files are in `examples/`.
+
+## Risk tiers
+
+| Tier | Meaning | Default |
+| --- | --- | --- |
+| read | GET/HEAD/OPTIONS with no danger signals | enabled |
+| write | Creates or modifies data | disabled |
+| sensitive | Exports, backups, secrets, login/logout, credential-shaped arguments | disabled |
+| admin | Roles, grants, impersonation, user management | disabled |
+| payment | Charges, refunds, payouts, checkout | disabled |
+| destructive | Deletes and anything delete-shaped, including DELETE-over-GET | disabled |
+
+Classification is heuristic: method, path, operationId, summary, tags and
+argument names. It is a seatbelt, not a proof. A `GET` that mutates state
+without saying so in its name will look like a read. Read the audit output,
+and wherever the API offers one, use a read-only or least-privilege token.
+That token is the real boundary; SpecLeash is the second layer.
+
+## What it does not do
+
+- **No hosted service.** There is no website to paste keys into, by design.
+- **No OAuth flows.** If the API uses OAuth2, supply an already-issued access
+  token via the environment variable; it is sent as a bearer token.
+- **No file uploads.** Multipart bodies are flagged and their tools disabled.
+- **No GraphQL, gRPC or SOAP.** OpenAPI 3.0/3.1 and Swagger 2.0 only.
+- **No spec, no server.** If an API has no OpenAPI document, write one first.
+  SpecLeash will not scrape docs pages and guess.
+- **No HTTP transport.** Generated servers speak MCP over stdio, for local
+  clients. Remote hosting is where the liability lives; it is out of scope.
+
+## Generated folder
+
+```text
+my-mcp/
+  server.py                  standalone MCP server, stdlib only
+  specleash.config.json      base URL, auth env var name, enabled tools
+  tools.manifest.json        every tool, its tier, flags and input schema
+  spec.snapshot.json         the spec it was generated from
+  specleash.lock.json        hashes pinning the snapshot and manifest
+  provenance.json            generator, source, policy hash, enabled tools
+  approval.json              present when non-read tools were approved
+  mcp-client.example.json    ready-made client config block
+  README.md                  how to run and enable tools
+```
+
+Dry-run mode shows the request a tool would send without sending it:
+
+```bash
+SPECLEASH_DRY_RUN=1 python3 my-mcp/server.py
+```
+
+Set `SPECLEASH_AUDIT_LOG=/path/to/log.jsonl` to append a hash-chained
+record per call, including blocked ones (tool, tier, method, path, status,
+outcome; never arguments or credentials). Verify it any time with
+`specleash verify-log /path/to/log.jsonl`.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+37 tests cover classification, policy gates, approvals, the two-key runtime
+gate, SARIF output, the diff gate, hash-chained audit logs, lock
+verification, the stdio runtime, dry-run secret handling, and a real HTTP
+call against a local test server including redirect refusal and
+echoed-secret redaction. The tool was also checked against the live
+Petstore spec and the full GitHub REST API spec during development. CI runs
+the tests plus CodeQL and Bandit.
+
+## Status
+
+Alpha, 0.2.0, experimental. Provided as-is under the MIT license, with no
+warranty and no support guarantee. Issues and pull requests are welcome;
+see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
+[SECURITY.md](SECURITY.md).
