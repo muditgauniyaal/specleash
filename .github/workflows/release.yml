@@ -1,0 +1,53 @@
+name: release
+
+# Publishes to PyPI via trusted publishing (OIDC, no stored API token)
+# when a version tag is pushed. Setup, once, by the maintainer:
+# PyPI project settings, Publishing, add a trusted publisher for
+# muditgauniyaal/specleash, workflow release.yml, environment pypi.
+# See docs/RELEASE_0.7.0.md for the full checklist.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build
+      - name: Smoke test the wheel in a clean venv
+        run: |
+          python3 -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          /tmp/smoke/bin/specleash --version
+          /tmp/smoke/bin/specleash audit examples/messy-api.json > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
