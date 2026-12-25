@@ -35,7 +35,7 @@ from .graphql import (
     type_ref_to_string,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -1953,6 +1953,7 @@ def generate_server(
     trust_search: bool = False,
     disable: list[str] | None = None,
     auth_override: str | None = None,
+    auth_env_var: str | None = None,
 ) -> dict[str, Any]:
     out = Path(out_dir).expanduser()
     tools, warnings = extract_any_tools(spec, include_tags, exclude_tags)
@@ -2066,7 +2067,9 @@ def generate_server(
         raise SpecError(f"Output directory is not empty: {out}. Pass --force to overwrite the generated files.")
     out.mkdir(parents=True, exist_ok=True)
 
-    env_var = _env_var_name(server_slug, auth)
+    env_var = auth_env_var or _env_var_name(server_slug, auth)
+    if auth.get("type", "none") == "none":
+        env_var = None
     config_auth = dict(auth)
     if env_var:
         config_auth["env"] = env_var

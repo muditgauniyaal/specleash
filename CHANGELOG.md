@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.8.1
+
+Registry pack: SpecLeash itself becomes an MCP server, so the official
+MCP registry listing points at a real runnable server, not a generator
+CLI pretending to be one.
+
+### Added
+
+- `specleash mcp`: stdio MCP server (dual-mode protocol, same patterns
+  as generated servers) exposing exactly three tools. `audit_spec`
+  (read-only) classifies a spec by risk. `generate_server` writes a
+  leashed server folder into an explicit `out_dir` only, refuses
+  system, home, root, and working-directory destinations, and refuses
+  overwrite unless `force` is set. `verify_folder` (read-only) checks
+  a generated folder against its hash lock.
+- Safety boundaries for agent-supplied arguments: no tool executes a
+  generated server or calls the target API; no tool accepts credential
+  values (auth style plus an environment variable NAME only,
+  secret-shaped arguments refused); `spec_url` must be public https,
+  private, loopback, and link-local hosts refused; credential-shaped
+  local paths refused; unknown tools and arguments rejected; errors
+  are clean and name the fix. Spec-derived output is taint-wrapped as
+  untrusted data.
+- `server.json` for the official MCP registry:
+  `io.github.muditgauniyaal/specleash`, PyPI package `specleash`,
+  `uvx` runtime hint, `mcp` package argument, stdio transport. README
+  carries the `mcp-name` ownership marker the registry checks in the
+  published PyPI description.
+- 13 new tests (114 total): protocol over stdio subprocess, audit on
+  both messy examples, generate and verify round trip, overwrite and
+  dangerous-destination refusal, secret-shaped argument refusal,
+  private spec URL refusal, registry file shape and marker.
+
 ## 0.8.0
 
 GraphQL mode: the same safety core, a second input format. No new

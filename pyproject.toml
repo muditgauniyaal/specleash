@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "specleash"
-version = "0.8.0"
+version = "0.8.1"
 description = "Turn an OpenAPI or GraphQL spec into a local MCP server, safe by default: audit first, read-only tools on, writes gated by policy and approvals."
 readme = "README.md"
 requires-python = ">=3.10"

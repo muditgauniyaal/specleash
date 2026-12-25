@@ -7,6 +7,8 @@
 
 Turn an OpenAPI or GraphQL spec into a local MCP server, safe by default.
 
+<!-- mcp-name: io.github.muditgauniyaal/specleash -->
+
 [![M8ven Verified Publisher](https://m8ven.ai/badge/mcp/muditgauniyaal/specleash?variant=verified)](https://m8ven.ai/mcp/muditgauniyaal/specleash?s=readme)
 
 > Experimental, provided "as is" with no warranty; you use it entirely at
@@ -129,6 +131,29 @@ directive enforcement (unknown directives are flagged in the audit,
 not silently trusted). `examples/messy-graphql.graphql` is the nasty
 fictional schema: delete and payment mutations, an admin grant, a
 poisoned description, and a webhook URL hiding in a filter input.
+
+## SpecLeash as an MCP server
+
+`specleash mcp` runs SpecLeash itself as a local MCP server over stdio,
+so an agent can audit and leash an API without leaving the client. It
+exposes exactly three tools: `audit_spec` (read-only), `generate_server`
+(writes a generated folder into an explicit `out_dir`), and
+`verify_folder` (read-only). No tool executes a generated server, calls
+the target API, or accepts credential values; generation takes an auth
+style and an environment variable name only. Spec URLs must be public
+https, private and loopback hosts are refused, and spec-derived output
+is wrapped as untrusted data.
+
+```json
+{
+  "mcpServers": {
+    "specleash": {
+      "command": "uvx",
+      "args": ["specleash", "mcp"]
+    }
+  }
+}
+```
 
 ## Enabling a write tool
 
@@ -268,7 +293,7 @@ pip install -e .
 python3 -m unittest discover -s tests -v
 ```
 
-101 tests cover classification, policy gates, approvals, the two-key runtime
+114 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
@@ -285,7 +310,7 @@ the tests plus CodeQL and Bandit.
 
 ## Status
 
-Alpha, 0.8.0, experimental. Provided as-is under the MIT license, with no
+Alpha, 0.8.1, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).

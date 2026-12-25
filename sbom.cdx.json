@@ -8,13 +8,13 @@
       {
         "vendor": "SpecLeash",
         "name": "make_sbom.py",
-        "version": "0.8.0"
+        "version": "0.8.1"
       }
     ],
     "component": {
       "type": "application",
       "name": "specleash",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "description": "Turn an OpenAPI spec into a local MCP server, safe by default.",
       "licenses": [
         {

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "description": "Audit OpenAPI or GraphQL specs and generate local MCP servers, safe by default.",
+  "name": "io.github.muditgauniyaal/specleash",
+  "packages": [
+    {
+      "identifier": "specleash",
+      "packageArguments": [
+        {
+          "description": "Run SpecLeash itself as an MCP server over stdio.",
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "registryBaseUrl": "https://pypi.org",
+      "registryType": "pypi",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.8.1"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/muditgauniyaal/specleash"
+  },
+  "title": "SpecLeash",
+  "version": "0.8.1",
+  "websiteUrl": "https://github.com/muditgauniyaal/specleash"
+}

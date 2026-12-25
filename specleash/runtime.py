@@ -53,7 +53,7 @@ META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
 META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
-SERVER_VERSION = "0.8.0"
+SERVER_VERSION = "0.8.1"
 
 CONFIG_KEYS = {
     "server_name", "protocol", "base_url", "auth", "enabled_tools", "timeout_seconds",

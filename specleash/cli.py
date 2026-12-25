@@ -97,6 +97,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="Run a generated server over stdio (your MCP client normally does this).")
     serve.add_argument("directory", help="Generated server folder.")
 
+    sub.add_parser(
+        "mcp",
+        help="Run SpecLeash itself as an MCP server over stdio "
+             "(audit_spec, generate_server, verify_folder).",
+    )
+
     diff = sub.add_parser("diff", help="Compare a new spec against a generated server. Fails CI on risk escalation.")
     diff.add_argument("directory", help="Previously generated server folder.")
     diff.add_argument("spec", help="New OpenAPI or GraphQL spec file, or https URL.")
@@ -256,6 +262,11 @@ def main(argv: list[str] | None = None) -> int:
             from .runtime import main as runtime_main
 
             return runtime_main(["--dir", args.directory])
+
+        if args.command == "mcp":
+            from .mcp_mode import main as mcp_main
+
+            return mcp_main()
 
         if args.command == "diff":
             spec, _source = load_spec(args.spec)
