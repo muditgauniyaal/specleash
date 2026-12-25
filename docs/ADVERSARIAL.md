@@ -14,7 +14,7 @@ does not go. No claim here depends on trusting this document.
 Reproduce everything with one command:
 
 ```bash
-python3 -m unittest tests.test_adversarial tests.test_hardening -v
+python3 -m unittest tests.test_adversarial tests.test_hardening tests.test_graphql -v
 ```
 
 ## The lab
@@ -139,10 +139,36 @@ Covered in `tests/test_hardening.py`, same lab style:
 - Seeded fuzzing: hundreds of mutated specs through audit and
   generate produce clean errors or success, never tracebacks.
 
+### 9. GraphQL: mutation exposure and document injection
+
+Covered in `tests/test_graphql.py` against a live local fake GraphQL
+server that records every request body:
+
+- Every mutation as a callable tool is the default in most GraphQL
+  converters, with warnings in descriptions for the destructive ones.
+  SpecLeash result: mutations are disabled by default, delete-shaped
+  mutations are destructive tier, and enabling one in config still
+  needs the second env key before anything reaches the API. The test
+  enables a rename mutation, calls it without the key, and the fake
+  server records zero requests for that call.
+- Argument values are never interpolated into the query document.
+  The test sends a value crafted to close the field and inject a
+  delete mutation; it arrives only inside the variables map, and the
+  document text is byte-identical to the hash-pinned original.
+- A delete-shaped query field is classified destructive, not read,
+  and a poisoned field description is neutralised and disabled.
+- A webhook URL nested inside an input object still flags the tool
+  SSRF-shaped and raises its tier; nesting is not a hiding place.
+- Secret-shaped return fields are never auto-selected, selection
+  sets are depth-capped and cycle-safe, and unknown or wrong-typed
+  nested input fields are rejected before any request.
+- Seeded SDL fuzz mutations produce clean parse errors or valid
+  schemas, never tracebacks.
+
 ## What this does not prove
 
 These tests cover the attack classes above, not every hostile spec.
-Classification is still heuristic: a `GET` that mutates state without
+Classification is still heuristic: a `GET` or GraphQL query that mutates state without
 saying so in its name will look like a read, which is why the README
 insists on a least-privilege or read-only token as the real boundary.
 SpecLeash is the second layer, and this suite is how that layer is

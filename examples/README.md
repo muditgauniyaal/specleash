@@ -14,3 +14,13 @@ python3 -m specleash verify /tmp/messy-mcp
 
 Only the plain reads come out enabled. Everything else is generated,
 classified, and off until you turn it on deliberately.
+
+`messy-graphql.graphql` is the GraphQL version: delete and payment
+mutations, an admin grant, a poisoned description, a delete hiding
+behind a query, and a webhook URL nested in a filter input.
+
+```bash
+python3 -m specleash audit examples/messy-graphql.graphql
+python3 -m specleash generate examples/messy-graphql.graphql \
+  --out /tmp/messy-graphql-mcp --base-url https://api.example.com/graphql
+```

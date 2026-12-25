@@ -36,14 +36,14 @@ def _add_tag_filters(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="specleash",
-        description="Turn an OpenAPI spec into a local MCP server, safe by default: "
+        description="Turn an OpenAPI or GraphQL spec into a local MCP server, safe by default: "
                     "read-only tools on, everything else off until you enable it.",
     )
     parser.add_argument("--version", action="version", version=f"specleash {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     audit = sub.add_parser("audit", help="Audit a spec before generating anything.")
-    audit.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    audit.add_argument("spec", help="OpenAPI JSON/YAML, GraphQL SDL (.graphql) or introspection JSON file, or an https URL.")
     audit.add_argument("--json", action="store_true", help="Print the full report as JSON.")
     audit.add_argument("--format", choices=["text", "json", "sarif"], default="text",
                        help="Output format. sarif feeds GitHub code scanning and other CI security tooling.")
@@ -59,10 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_tag_filters(audit)
 
     generate = sub.add_parser("generate", help="Generate a local MCP server folder.")
-    generate.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    generate.add_argument("spec", help="OpenAPI JSON/YAML, GraphQL SDL (.graphql) or introspection JSON file, or an https URL.")
     generate.add_argument("--out", required=True, help="Output folder for the generated server.")
     generate.add_argument("--name", help="Server name (default: API title from the spec).")
-    generate.add_argument("--base-url", help="Override the API base URL from the spec.")
+    generate.add_argument("--base-url", help="Override the API base URL from the spec. For GraphQL, the exact endpoint URL (required, pinned).")
+    generate.add_argument("--auth", choices=["bearer", "api-key-header", "none"], default=None,
+                          help="Credential style. GraphQL defaults to bearer; use none for public APIs.")
     generate.add_argument("--enable", action="append", default=[], metavar="TOOL",
                           help="Enable a specific tool by name (repeatable). Use for writes you have reviewed.")
     generate.add_argument("--enable-tier", action="append", default=[], choices=list(TIERS), metavar="TIER",
@@ -97,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     diff = sub.add_parser("diff", help="Compare a new spec against a generated server. Fails CI on risk escalation.")
     diff.add_argument("directory", help="Previously generated server folder.")
-    diff.add_argument("spec", help="New OpenAPI spec file or https URL.")
+    diff.add_argument("spec", help="New OpenAPI or GraphQL spec file, or https URL.")
     diff.add_argument("--json", action="store_true", help="Print the diff as JSON.")
     _add_tag_filters(diff)
 
@@ -106,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_log.add_argument("--json", action="store_true", help="Print the result as JSON.")
 
     triage = sub.add_parser("triage", help="Walk low/medium-confidence tools and write a policy file with your decisions.")
-    triage.add_argument("spec", help="Path to an OpenAPI JSON/YAML file, or an https URL.")
+    triage.add_argument("spec", help="OpenAPI JSON/YAML, GraphQL SDL (.graphql) or introspection JSON file, or an https URL.")
     triage.add_argument("--out", default="specleash-policy.json", help="Policy file to write.")
     _add_tag_filters(triage)
 
@@ -203,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile=load_json_or_yaml(args.profile, "Profile") if args.profile else None,
                 trust_search=args.trust_search_posts,
                 disable=disable,
+                auth_override=args.auth,
             )
             print(f"Generated {summary['server_name']} MCP server in {summary['out_dir']}")
             print(f"Tools: {summary['enabled_count']} enabled of {summary['total_tools']} total "

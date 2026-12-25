@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0
+
+GraphQL mode: the same safety core, a second input format. No new
+mandatory steps; audit and generate accept GraphQL files exactly where
+they accepted OpenAPI files.
+
+### Added
+
+- GraphQL SDL (`.graphql` / `.gql`) and introspection JSON inputs,
+  auto-detected by extension and content. Hand-rolled stdlib parser:
+  type, input, enum, scalar, interface, union, schema, extend and
+  directive definitions, string and block-string descriptions,
+  custom root type names. Executable documents and malformed schemas
+  fail with clean line-numbered errors, never tracebacks. Seeded fuzz
+  mutations of the example schema are in the test suite.
+- Query fields are read tools, enabled by default within the tool
+  budget, unless danger signals say otherwise (a delete-shaped query
+  is destructive and off). Mutation fields are write or higher via
+  the existing keyword classification, never reads, disabled by
+  default, with the two-key env gate, approvals and policy applying
+  exactly as for OpenAPI tools.
+- Generated documents are built once at generation time and
+  hash-pinned in the manifest. Argument values travel only in the
+  GraphQL variables map, never interpolated into query text.
+  Selection sets derive from return types with a depth cap, cycle
+  handling, a total field cap, fields with required arguments
+  skipped, and secret-shaped fields never auto-selected.
+- Endpoint is operator-pinned with `--base-url` (required for
+  GraphQL, schemas carry no endpoint). Auth defaults to bearer from
+  the environment; `--auth none` and `--auth api-key-header` cover
+  public and key-header APIs. Doctor, client snippets, dry-run,
+  step-up preview, audit log, taint wrapping and secret redaction
+  all work on GraphQL servers unchanged.
+- Nested input objects are validated recursively at call time
+  (unknown fields, required fields, enum values, types), and nested
+  URL-shaped or sensitive argument names count for classification,
+  not only top-level ones. This also tightens OpenAPI body handling.
+- `examples/messy-graphql.graphql`: delete and payment mutations,
+  admin grant, poisoned description, webhook URL in a filter input.
+
+### Not supported yet
+
+- Live introspection fetching, subscriptions, GraphQL file uploads,
+  and custom directive enforcement (unknown directives are flagged
+  in the audit). SDL over https URL works through the existing spec
+  fetch path; introspection results are file inputs.
+
 ## 0.7.0
 
 Safety first, friction budget second: nothing below adds a mandatory

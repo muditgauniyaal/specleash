@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-Turn an OpenAPI spec into a local MCP server, safe by default.
+Turn an OpenAPI or GraphQL spec into a local MCP server, safe by default.
 
 [![M8ven Verified Publisher](https://m8ven.ai/badge/mcp/muditgauniyaal/specleash?variant=verified)](https://m8ven.ai/mcp/muditgauniyaal/specleash?s=readme)
 
@@ -24,7 +24,7 @@ Enabled by default: 2 of 12
 uvx specleash audit ./openapi.json        # or: pip install specleash
 ```
 
-Most OpenAPI-to-MCP converters expose every endpoint as a tool. That hands a
+Most OpenAPI and GraphQL to MCP converters expose every endpoint and mutation as a tool. That hands a
 model your delete, payment and admin endpoints along with the harmless reads,
 and buries it in hundreds of tools it cannot choose between reliably.
 
@@ -97,6 +97,39 @@ over GET, a payment endpoint, an admin grant, a poisoned description,
 duplicate operationIds, a deprecated endpoint and a file upload. The audit
 shows how each one is classified and why it is off by default.
 
+## GraphQL
+
+Same leash, GraphQL schemas. Queries are read tools, enabled by default
+within the tool budget. Mutations are writes or higher, disabled by
+default, and payment or destructive mutations need both env keys, same
+as OpenAPI. Input is an SDL file or an introspection JSON result:
+
+```bash
+specleash audit ./schema.graphql
+specleash generate ./schema.graphql --out ./my-graphql-mcp \
+  --base-url https://api.example.com/graphql
+specleash doctor ./my-graphql-mcp
+```
+
+The endpoint is the `--base-url` you pin; the schema cannot redirect
+credentials anywhere else. Auth defaults to a bearer token from the
+environment (`--auth none` for public APIs, `--auth api-key-header`
+for key headers). Generated documents are built once at generation
+time and hash-pinned; argument values travel only in the GraphQL
+variables map, never interpolated into the query text, so a value
+cannot break out and become GraphQL syntax. Selection sets are
+derived from return types with a depth cap, cycle handling, and
+secret-shaped fields never auto-selected. Poisoned descriptions,
+SSRF-shaped URL arguments (including nested inside input objects),
+and danger-keyword queries are caught the same way as OpenAPI.
+
+Not in 0.8: live introspection fetching (save the introspection
+result to a file first), subscriptions, file uploads, and custom
+directive enforcement (unknown directives are flagged in the audit,
+not silently trusted). `examples/messy-graphql.graphql` is the nasty
+fictional schema: delete and payment mutations, an admin grant, a
+poisoned description, and a webhook URL hiding in a filter input.
+
 ## Enabling a write tool
 
 Review the tool in `tools.manifest.json` inside the generated folder, then
@@ -150,7 +183,7 @@ Example policy and approval files are in `examples/`.
 
 | Tier | Meaning | Default |
 | --- | --- | --- |
-| read | GET/HEAD/OPTIONS with no danger signals | enabled |
+| read | GET/HEAD/OPTIONS, GraphQL queries, no danger signals | enabled |
 | write | Creates or modifies data | disabled |
 | sensitive | Exports, backups, secrets, login/logout, credential-shaped arguments | disabled |
 | admin | Roles, grants, impersonation, user management | disabled |
@@ -193,8 +226,8 @@ file exfiltration tool.
 - **No hosted service.** There is no website to paste keys into, by design.
 - **No interactive OAuth login.** There is no browser authorization-code
   dance; bring a refresh token or an access token.
-- **No GraphQL, gRPC or SOAP.** OpenAPI 3.0/3.1 and Swagger 2.0 only.
-- **No spec, no server.** If an API has no OpenAPI document, write one first.
+- **No gRPC or SOAP.** OpenAPI 3.0/3.1, Swagger 2.0, and GraphQL SDL or introspection JSON.
+- **No spec, no server.** If an API has no OpenAPI document or GraphQL schema, write one first.
   SpecLeash will not scrape docs pages and guess.
 - **No HTTP transport.** Generated servers speak MCP over stdio, for local
   clients. Remote hosting is where the liability lives; it is out of scope.
@@ -235,7 +268,7 @@ pip install -e .
 python3 -m unittest discover -s tests -v
 ```
 
-89 tests cover classification, policy gates, approvals, the two-key runtime
+101 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
@@ -252,7 +285,7 @@ the tests plus CodeQL and Bandit.
 
 ## Status
 
-Alpha, 0.7.0, experimental. Provided as-is under the MIT license, with no
+Alpha, 0.8.0, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).

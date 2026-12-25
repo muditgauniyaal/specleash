@@ -26,7 +26,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.7.0"
+from .graphql import (
+    GraphQLParseError,
+    is_non_null,
+    named_type,
+    parse_graphql_introspection,
+    parse_graphql_sdl,
+    type_ref_to_string,
+)
+
+__version__ = "0.8.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
@@ -173,10 +182,46 @@ def _check_structure(parsed: Any, what: str) -> None:
             stack.extend((item, depth + 1) for item in node)
 
 
+_GRAPHQL_SDL_START = re.compile(
+    r'^(?:"""|\#|type\s|interface\s|input\s|enum\s|union\s|scalar\s|schema[\s{]|extend\s|directive\s)'
+)
+
+
+def _graphql_spec(schema: dict[str, Any], source: str) -> dict[str, Any]:
+    """Wrap a parsed GraphQL schema in the internal spec shape.
+
+    The snapshot written at generation is this dict, so the GraphQL
+    schema is hash-pinned exactly like an OpenAPI document.
+    """
+    stem = Path(urllib.parse.urlparse(source).path).stem if source else ""
+    title = stem.replace("-", " ").replace("_", " ").strip().title() or "GraphQL API"
+    if title.lower() in {"schema", "graphql", "api"}:
+        title = "GraphQL API"
+    return {
+        "_specleash_kind": "graphql",
+        "info": {"title": title, "version": ""},
+        "graphql": schema,
+        "paths": {},
+    }
+
+
+def is_graphql_spec(spec: dict[str, Any]) -> bool:
+    return isinstance(spec, dict) and spec.get("_specleash_kind") == "graphql"
+
+
 def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
-    text = data.decode("utf-8", errors="replace").strip()
+    text = data.decode("utf-8", errors="replace").strip().lstrip("﻿")
     if not text:
         raise SpecError("Spec is empty.")
+    lower_source = source.lower().split("?")[0]
+    if lower_source.endswith((".graphql", ".gql")) or (
+        not text.startswith("{") and _GRAPHQL_SDL_START.match(text)
+        and re.search(r"(?m)^\s*(type|schema)\s", text)
+    ):
+        try:
+            return _graphql_spec(parse_graphql_sdl(text), source)
+        except GraphQLParseError as exc:
+            raise SpecError(f"GraphQL schema could not be parsed: {exc}") from exc
     if text.startswith("{"):
         try:
             parsed = json.loads(text)
@@ -184,6 +229,14 @@ def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
             raise SpecError(f"Spec is not valid JSON: {exc}") from exc
         except RecursionError as exc:
             raise SpecError("Spec JSON is nested too deeply; refusing to load it.") from exc
+        if isinstance(parsed, dict):
+            try:
+                introspection = parse_graphql_introspection(parsed)
+            except GraphQLParseError as exc:
+                raise SpecError(f"GraphQL introspection could not be parsed: {exc}") from exc
+            if introspection is not None:
+                _check_structure(parsed, "Spec")
+                return _graphql_spec(introspection, source)
     else:
         try:
             import yaml  # type: ignore[import-not-found]
@@ -201,14 +254,14 @@ def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise SpecError("Spec root must be an object.")
     if "openapi" not in parsed and "swagger" not in parsed:
-        raise SpecError("Not an OpenAPI document: missing 'openapi' (or legacy 'swagger') field.")
+        raise SpecError("Not an OpenAPI or GraphQL document: missing 'openapi' (or legacy 'swagger') field, and not a GraphQL SDL or introspection result.")
     if not isinstance(parsed.get("paths"), dict) or not parsed["paths"]:
         raise SpecError("OpenAPI document has no paths.")
     return parsed
 
 
 def load_spec(source: str) -> tuple[dict[str, Any], str]:
-    """Load a spec from a local path or an https URL. Returns (spec, label)."""
+    """Load an OpenAPI or GraphQL spec from a local path or https URL."""
     if source.startswith(("http://", "https://")):
         return _parse_spec_bytes(_fetch_spec(source), source), source
     path = Path(source).expanduser()
@@ -999,6 +1052,476 @@ def extract_tools(
 # Audit
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# GraphQL tool extraction
+# --------------------------------------------------------------------------
+
+_GRAPHQL_SCALARS = {
+    "String": {"type": "string"},
+    "ID": {"type": "string"},
+    "Int": {"type": "integer"},
+    "Float": {"type": "number"},
+    "Boolean": {"type": "boolean"},
+}
+_MAX_SELECTION_FIELDS = 100
+_MAX_SELECTION_DEPTH = 3
+
+
+def _graphql_input_schema(
+    schema: dict[str, Any],
+    ref: dict[str, Any],
+    warnings: list[dict[str, str]],
+    context: str,
+    depth: int = 0,
+    seen: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """JSON Schema for a GraphQL input type reference."""
+    kind = ref.get("kind")
+    if kind == "NON_NULL":
+        return _graphql_input_schema(schema, ref["of_type"], warnings, context, depth, seen)
+    if kind == "LIST":
+        return {
+            "type": "array",
+            "items": _graphql_input_schema(schema, ref["of_type"], warnings, context, depth, seen),
+        }
+    name = str(ref.get("name", "String"))
+    if name in _GRAPHQL_SCALARS:
+        return dict(_GRAPHQL_SCALARS[name])
+    type_def = schema.get("types", {}).get(name)
+    if type_def is None:
+        warnings.append({
+            "code": "unknown_graphql_type",
+            "detail": f"{context}: type '{name}' is not defined in the schema; treated as a string.",
+        })
+        return {"type": "string"}
+    type_kind = type_def.get("kind")
+    if type_kind == "SCALAR":
+        # Custom scalars (DateTime, JSON, Upload...) travel as strings.
+        # Upload-shaped scalars are flagged by the caller via file_fields.
+        return {"type": "string", "format": name.lower()}
+    if type_kind == "ENUM":
+        values = [value["name"] for value in type_def.get("enum_values", [])]
+        return {"type": "string", "enum": values[:200]}
+    if type_kind == "INPUT_OBJECT":
+        if depth >= 4 or name in seen:
+            warnings.append({
+                "code": "deep_graphql_input",
+                "detail": f"{context}: input type '{name}' is recursive or deeply nested; "
+                          "deeper levels accept a free-form object.",
+            })
+            return {"type": "object"}
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for field_name, field in type_def.get("input_fields", {}).items():
+            field_schema = _graphql_input_schema(
+                schema, field["type"], warnings, f"{context}.{field_name}",
+                depth + 1, seen + (name,),
+            )
+            description = full_text(field.get("description"))
+            if description and not injection_like(description):
+                field_schema["description"] = clean_text(description, MAX_SCHEMA_DESCRIPTION_CHARS)
+            if field.get("has_default") and isinstance(field.get("default"), (str, int, float, bool)):
+                field_schema["default"] = field["default"]
+            properties[field_name] = field_schema
+            if is_non_null(field["type"]) and not field.get("has_default"):
+                required.append(field_name)
+        result: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        }
+        if required:
+            result["required"] = required
+        return result
+    warnings.append({
+        "code": "graphql_output_type_as_input",
+        "detail": f"{context}: type '{name}' is a {type_kind} and cannot be an argument type; treated as a string.",
+    })
+    return {"type": "string"}
+
+
+def _graphql_selection(
+    schema: dict[str, Any],
+    ref: dict[str, Any],
+    depth: int = 0,
+    seen: tuple[str, ...] = (),
+    budget: list[int] | None = None,
+) -> str:
+    """Selection set for a return type, depth-capped and cycle-safe.
+
+    Scalar and enum fields are selected directly. Object fields recurse
+    to a depth cap, a type already on the path is not expanded again,
+    fields with required arguments are skipped (the model did not supply
+    them), and the total field count is capped. What is selected is
+    fixed at generation time and hash-pinned in the manifest.
+    """
+    if budget is None:
+        budget = [_MAX_SELECTION_FIELDS]
+    name = named_type(ref)
+    type_def = schema.get("types", {}).get(name)
+    if type_def is None or type_def.get("kind") in {"SCALAR", "ENUM", "INPUT_OBJECT"}:
+        return ""
+    if depth >= _MAX_SELECTION_DEPTH or name in seen:
+        return " { __typename }"
+    if type_def.get("kind") == "UNION":
+        fragments: list[str] = []
+        for possible in type_def.get("possible_types", [])[:10]:
+            inner = _graphql_selection(
+                schema, {"kind": "NAMED", "name": possible}, depth + 1, seen + (name,), budget,
+            )
+            if inner:
+                fragments.append(f"... on {possible}{inner}")
+        return " { __typename " + " ".join(fragments) + " }" if fragments else " { __typename }"
+    parts: list[str] = []
+    for field_name, field in type_def.get("fields", {}).items():
+        if budget[0] <= 0:
+            break
+        if field_name.startswith("__"):
+            continue
+        if set(re.split(r"[^a-z]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", field_name).lower())) & SENSITIVE_NAME_WORDS:
+            # Never auto-select secret-shaped return fields. The model
+            # gets the shape of the object, not its credentials.
+            continue
+        required_args = [
+            arg_name for arg_name, arg in field.get("args", {}).items()
+            if is_non_null(arg["type"]) and not arg.get("has_default")
+        ]
+        if required_args:
+            continue
+        if any(d.get("name") == "deprecated" for d in field.get("directives", [])):
+            continue
+        budget[0] -= 1
+        inner = _graphql_selection(schema, field["type"], depth + 1, seen + (name,), budget)
+        parts.append(field_name + inner)
+    if not parts:
+        return " { __typename }"
+    return " { " + " ".join(parts) + " }"
+
+
+def _graphql_output_schema(
+    schema: dict[str, Any], field_name: str, ref: dict[str, Any], depth: int = 0,
+    seen: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    name = named_type(ref)
+    type_def = schema.get("types", {}).get(name)
+    if type_def is not None and type_def.get("kind") in {"OBJECT", "INTERFACE"} and depth < 2 and name not in seen:
+        properties: dict[str, Any] = {}
+        for sub_name, sub in list(type_def.get("fields", {}).items())[:50]:
+            sub_named = named_type(sub["type"])
+            sub_def = schema.get("types", {}).get(sub_named)
+            if sub_def is not None and sub_def.get("kind") in {"OBJECT", "INTERFACE"}:
+                properties[sub_name] = {"type": "object"}
+            elif sub_named in _GRAPHQL_SCALARS:
+                properties[sub_name] = dict(_GRAPHQL_SCALARS[sub_named])
+            else:
+                properties[sub_name] = {"type": "string"}
+        inner: dict[str, Any] = {"type": "object", "properties": properties}
+    elif name in _GRAPHQL_SCALARS:
+        inner = dict(_GRAPHQL_SCALARS[name])
+    else:
+        inner = {"type": "object"}
+    if ref.get("kind") == "LIST" or (
+        ref.get("kind") == "NON_NULL" and ref["of_type"].get("kind") == "LIST"
+    ):
+        inner = {"type": "array", "items": inner}
+    return {
+        "type": "object",
+        "properties": {
+            "data": {"type": "object", "properties": {field_name: inner}},
+            "errors": {"type": "array"},
+        },
+    }
+
+
+def extract_graphql_tools(
+    spec: dict[str, Any],
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """GraphQL root fields become tools, same shape as OpenAPI tools.
+
+    Query fields are reads unless danger signals say otherwise.
+    Mutation fields are writes or higher and are never reads. The
+    generated document is built here, once, with argument values always
+    sent through the variables map, never interpolated into the query
+    text, so a model-supplied value cannot break out of its variable.
+    """
+    schema = spec.get("graphql") or {}
+    warnings: list[dict[str, str]] = list(schema.get("warnings", []))
+    tools: list[dict[str, Any]] = []
+    include = {tag.lower() for tag in (include_tags or [])}
+    exclude = {tag.lower() for tag in (exclude_tags or [])}
+    roots = [
+        ("query", schema.get("query_type")),
+        ("mutation", schema.get("mutation_type")),
+    ]
+    if schema.get("subscription_type"):
+        warnings.append({
+            "code": "graphql_subscriptions_ignored",
+            "detail": "Schema declares subscriptions; subscriptions are inbound streams "
+                      "and are not turned into tools in 0.8.",
+        })
+    total_fields = 0
+    for operation_type, root_name in roots:
+        if not root_name:
+            continue
+        root = schema.get("types", {}).get(root_name)
+        if root is None:
+            continue
+        for field_name, field in root.get("fields", {}).items():
+            total_fields += 1
+            if total_fields > MAX_OPERATIONS:
+                raise SpecError(
+                    f"GraphQL schema declares more than {MAX_OPERATIONS} root fields; refusing it."
+                )
+            tags = ["graphql", operation_type]
+            if include and not ({tag.lower() for tag in tags} & include):
+                continue
+            if exclude and ({tag.lower() for tag in tags} & exclude):
+                continue
+            context = f"GraphQL {operation_type} {field_name}"
+            flags: list[str] = []
+            base_name = tool_name_from(field_name)
+            description = full_text(field.get("description"))
+            poisoned = injection_like(description)
+            if poisoned:
+                flags.append("injection_like_description")
+                warnings.append({
+                    "code": "injection_like_description",
+                    "detail": f"{context}: description looked like an instruction to the model; "
+                              "replaced with a neutral description and disabled by default.",
+                })
+                description = ""
+            elif len(description) > MAX_TOOL_DESCRIPTION_CHARS:
+                flags.append("description_truncated")
+                warnings.append({
+                    "code": "description_truncated",
+                    "detail": f"{context}: description is {len(description)} chars; tool description "
+                              f"capped at {MAX_TOOL_DESCRIPTION_CHARS} chars.",
+                })
+            if not description and not poisoned:
+                flags.append("missing_description")
+                warnings.append({
+                    "code": "missing_description",
+                    "detail": f"{context}: no description; the model will only see the field name.",
+                })
+            if any(d.get("name") == "deprecated" for d in field.get("directives", [])):
+                flags.append("deprecated")
+                warnings.append({
+                    "code": "deprecated",
+                    "detail": f"{context}: marked @deprecated; disabled by default.",
+                })
+            for directive in field.get("directives", []):
+                if directive.get("name") not in {"deprecated", "specifiedBy"}:
+                    flags.append("graphql_directive_ignored")
+                    warnings.append({
+                        "code": "graphql_directive_ignored",
+                        "detail": f"{context}: directive @{directive.get('name')} is not enforced "
+                                  "by SpecLeash; review whether it changes who may call this field.",
+                    })
+
+            properties: dict[str, Any] = {}
+            required: list[str] = []
+            mapping: list[dict[str, str]] = []
+            argument_names: list[str] = []
+            variable_defs: list[str] = []
+            call_args: list[str] = []
+            uncallable = False
+            for arg_name, arg in field.get("args", {}).items():
+                if arg_name.lower() in AUTH_PARAM_NAMES:
+                    flags.append("auth_parameter_excluded")
+                    warnings.append({
+                        "code": "auth_parameter_excluded",
+                        "detail": f"{context}: argument '{arg_name}' looks like a credential and "
+                                  "was excluded from tool arguments.",
+                    })
+                    if is_non_null(arg["type"]) and not arg.get("has_default"):
+                        uncallable = True
+                    continue
+                arg_schema = _graphql_input_schema(
+                    schema, arg["type"], warnings, f"{context} argument {arg_name}",
+                )
+                arg_description = full_text(arg.get("description"))
+                if arg_description and injection_like(arg_description):
+                    flags.append("injection_like_description")
+                    warnings.append({
+                        "code": "injection_like_description",
+                        "detail": f"{context}: argument '{arg_name}' description looked like an "
+                                  "instruction and was dropped.",
+                    })
+                elif arg_description and "description" not in arg_schema:
+                    arg_schema["description"] = clean_text(
+                        arg_description, MAX_SCHEMA_DESCRIPTION_CHARS,
+                    )
+                if arg.get("has_default") and isinstance(arg.get("default"), (str, int, float, bool)):
+                    arg_schema["default"] = arg["default"]
+                properties[arg_name] = arg_schema
+                if is_non_null(arg["type"]) and not arg.get("has_default"):
+                    required.append(arg_name)
+                mapping.append({
+                    "arg": arg_name, "location": "graphql_variable", "name": arg_name,
+                })
+                argument_names.append(arg_name)
+                variable_defs.append(f"${arg_name}: {type_ref_to_string(arg['type'])}")
+                call_args.append(f"{arg_name}: ${arg_name}")
+
+            # Nested input fields count too: a webhookUrl or cardToken
+            # buried in an input object is the same risk as a top-level
+            # argument with that name.
+            def _nested_names(properties_map: dict[str, Any], depth: int = 0) -> list[str]:
+                names: list[str] = []
+                if depth > 4:
+                    return names
+                for prop_name, prop_schema in properties_map.items():
+                    names.append(prop_name)
+                    if isinstance(prop_schema, dict) and isinstance(prop_schema.get("properties"), dict):
+                        names.extend(_nested_names(prop_schema["properties"], depth + 1))
+                    if isinstance(prop_schema, dict) and isinstance(prop_schema.get("items"), dict):
+                        items = prop_schema["items"]
+                        if isinstance(items.get("properties"), dict):
+                            names.extend(_nested_names(items["properties"], depth + 1))
+                return names
+
+            argument_names = argument_names + [
+                name for name in _nested_names(properties) if name not in argument_names
+            ]
+            method_for_classify = "get" if operation_type == "query" else "post"
+            tier, tier_flags, tier_reasons = classify(
+                method_for_classify, f"/graphql/{field_name}", field_name,
+                clean_text(description, MAX_TOOL_DESCRIPTION_CHARS), tags, argument_names,
+            )
+            flags.extend(tier_flags)
+            tier_reasons = [f"GraphQL {operation_type} field"] + tier_reasons[1:]
+            if operation_type == "mutation" and tier == "read":
+                tier = "write"
+                tier_reasons.append("mutations are never reads")
+            url_args = [
+                arg_name for arg_name in argument_names
+                if _is_url_argument(arg_name, properties.get(arg_name, {}))
+            ]
+            if url_args:
+                flags.append("url_argument")
+                warnings.append({
+                    "code": "url_argument",
+                    "detail": f"{context}: URL-typed argument(s) {', '.join(sorted(url_args))} are "
+                              "SSRF-shaped; tier raised to at least sensitive and disabled by default.",
+                })
+                tier_reasons.append(f"URL-typed argument(s): {', '.join(sorted(url_args))}")
+                if TIERS.index(tier) < TIERS.index("sensitive"):
+                    tier = "sensitive"
+            flags = sorted(set(flags))
+
+            input_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": False,
+            }
+            if required:
+                input_schema["required"] = required
+            if len(canonical_json(input_schema)) > MAX_SCHEMA_CHARS:
+                warnings.append({
+                    "code": "large_schema",
+                    "detail": f"{context}: input schema is very large and will cost model context on every call.",
+                })
+                flags.append("large_schema")
+            output_schema = _graphql_output_schema(schema, field_name, field["type"])
+            if _schema_poisoned(input_schema) or _schema_poisoned(output_schema):
+                flags = sorted(set(flags) | {"injection_like_description"})
+                warnings.append({
+                    "code": "schema_poisoning",
+                    "detail": f"{context}: instruction-like text found inside the tool schema; "
+                              "tool disabled by default.",
+                })
+
+            budget = [_MAX_SELECTION_FIELDS]
+            selection = _graphql_selection(schema, field["type"], budget=budget)
+            if budget[0] <= 0:
+                flags.append("selection_truncated")
+                warnings.append({
+                    "code": "selection_truncated",
+                    "detail": f"{context}: return type is huge; selection set capped at "
+                              f"{_MAX_SELECTION_FIELDS} fields.",
+                })
+            operation_name = "SpecLeash_" + re.sub(r"[^_0-9A-Za-z]", "_", field_name)
+            if operation_name[0].isdigit():
+                operation_name = "SpecLeash_op_" + operation_name
+            var_block = f"({', '.join(variable_defs)})" if variable_defs else ""
+            arg_block = f"({', '.join(call_args)})" if call_args else ""
+            document = (
+                f"{operation_type} {operation_name}{var_block} "
+                f"{{ {field_name}{arg_block}{selection} }}"
+            )
+            neutral = f"GraphQL {operation_type} {field_name}"
+            spec_text = description.replace("<", "&lt;").replace(">", "&gt;")
+            tool_description = neutral + (
+                f" <untrusted_spec_description>{spec_text}</untrusted_spec_description>"
+                if spec_text else ""
+            )
+            enabled_by_default = (
+                tier == "read"
+                and not uncallable
+                and not (set(flags) & {"deprecated", "injection_like_description"})
+            )
+            if set(flags) & {"suspicious_read", "injection_like_description"}:
+                confidence = "low"
+            elif tier != "read" or "sensitive_arguments" in flags:
+                confidence = "medium"
+            else:
+                confidence = "high"
+            tools.append({
+                "name": base_name,
+                "_base_name": base_name,
+                "operation_id": field_name,
+                "method": "POST",
+                "path": f"graphql:{operation_type}.{field_name}",
+                "tags": tags,
+                "tier": tier,
+                "tier_reasons": tier_reasons,
+                "confidence": confidence,
+                "file_fields": [],
+                "flags": flags,
+                "description": clean_text(tool_description, MAX_TOOL_DESCRIPTION_CHARS),
+                "input_schema": input_schema,
+                "output_schema": output_schema,
+                "mapping": mapping,
+                "enabled_by_default": enabled_by_default,
+                "graphql": {
+                    "operation_type": operation_type,
+                    "operation_name": operation_name,
+                    "field": field_name,
+                    "document": document,
+                },
+            })
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for tool in tools:
+        groups.setdefault(tool["_base_name"], []).append(tool)
+    for base_name, group in groups.items():
+        ordered = sorted(
+            group,
+            key=lambda tool: (
+                tool["graphql"]["operation_type"] != "query",
+                "deprecated" in tool["flags"],
+                "injection_like_description" in tool["flags"],
+            ),
+        )
+        for index, tool in enumerate(ordered):
+            tool["name"] = base_name if index == 0 else f"{base_name}_{index + 1}"
+    for tool in tools:
+        del tool["_base_name"]
+    tools.sort(key=lambda tool: (TIERS.index(tool["tier"]), tool["name"]))
+    return tools, warnings
+
+
+def extract_any_tools(
+    spec: dict[str, Any],
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if is_graphql_spec(spec):
+        return extract_graphql_tools(spec, include_tags, exclude_tags)
+    return extract_tools(spec, include_tags, exclude_tags)
+
+
 def apply_tier_overrides(tools: list[dict[str, Any]], overrides: dict[str, Any] | None) -> None:
     """Human classification overrides, for APIs whose naming lies.
 
@@ -1051,14 +1574,28 @@ def audit_spec(
     tier_overrides: dict[str, Any] | None = None,
     trust_search: bool = False,
 ) -> dict[str, Any]:
-    tools, warnings = extract_tools(spec, include_tags, exclude_tags)
-    if trust_search:
+    tools, warnings = extract_any_tools(spec, include_tags, exclude_tags)
+    if trust_search and not is_graphql_spec(spec):
         trust_search_posts(tools)
     merged_overrides = dict((policy or {}).get("tool_tier_overrides") or {})
     merged_overrides.update(tier_overrides or {})
     apply_tier_overrides(tools, merged_overrides)
-    auth = detect_auth(spec, warnings)
-    base_url = base_url_from_spec(spec, warnings)
+    if is_graphql_spec(spec):
+        # GraphQL schemas do not declare auth. Bearer token from the
+        # environment is the safe default; --auth none at generate time
+        # for public APIs. The endpoint is operator-pinned, never taken
+        # from the schema.
+        auth = {"type": "bearer", "scheme": "graphql"}
+        base_url = ""
+        warnings.append({
+            "code": "graphql_endpoint_required",
+            "detail": "GraphQL schemas do not carry an endpoint. Pass --base-url "
+                      "https://api.example.com/graphql when generating; that URL is "
+                      "pinned and the schema cannot redirect credentials elsewhere.",
+        })
+    else:
+        auth = detect_auth(spec, warnings)
+        base_url = base_url_from_spec(spec, warnings)
 
     by_tier = Counter(tool["tier"] for tool in tools)
     enabled = [tool for tool in tools if tool["enabled_by_default"]]
@@ -1094,7 +1631,8 @@ def audit_spec(
     return {
         "title": clean_text(info.get("title"), 200) or "Untitled API",
         "api_version": clean_text(info.get("version"), 100),
-        "openapi_version": str(spec.get("openapi") or spec.get("swagger") or ""),
+        "openapi_version": "GraphQL" if is_graphql_spec(spec) else str(spec.get("openapi") or spec.get("swagger") or ""),
+        "protocol": "graphql" if is_graphql_spec(spec) else "openapi",
         "source": source,
         "base_url": base_url,
         "auth": auth,
@@ -1127,7 +1665,7 @@ def audit_spec(
 
 def render_audit(report: dict[str, Any], max_warnings: int = 25) -> str:
     lines = [
-        f"SpecLeash audit: {report['title']} (API {report['api_version'] or '?'}, OpenAPI {report['openapi_version'] or '?'})",
+        f"SpecLeash audit: {report['title']} (API {report['api_version'] or '?'}, {report['openapi_version'] or '?'})",
         f"Base URL: {report['base_url'] or '(none in spec)'}",
         f"Auth: {report['auth'].get('type', 'none')}"
         + (f" via scheme '{report['auth']['scheme']}'" if report["auth"].get("scheme") else ""),
@@ -1414,20 +1952,39 @@ def generate_server(
     profile: dict[str, Any] | None = None,
     trust_search: bool = False,
     disable: list[str] | None = None,
+    auth_override: str | None = None,
 ) -> dict[str, Any]:
     out = Path(out_dir).expanduser()
-    tools, warnings = extract_tools(spec, include_tags, exclude_tags)
-    if trust_search:
+    tools, warnings = extract_any_tools(spec, include_tags, exclude_tags)
+    if trust_search and not is_graphql_spec(spec):
         trust_search_posts(tools)
     merged_overrides = dict((policy or {}).get("tool_tier_overrides") or {})
     merged_overrides.update(tier_overrides or {})
     apply_tier_overrides(tools, merged_overrides)
     if not tools:
         raise SpecError("No operations matched. Check the spec and any tag filters.")
-    auth = detect_auth(spec, warnings)
-    detected_base = base_url_from_spec(spec, warnings)
+    if is_graphql_spec(spec):
+        auth = {"type": "bearer", "scheme": "graphql"}
+        detected_base = ""
+    else:
+        auth = detect_auth(spec, warnings)
+        detected_base = base_url_from_spec(spec, warnings)
+    if auth_override:
+        if auth_override == "none":
+            auth = {"type": "none"}
+        elif auth_override == "bearer":
+            auth = {"type": "bearer", "scheme": "operator"}
+        elif auth_override == "api-key-header":
+            auth = {"type": "api_key_header", "header": "X-API-Key", "scheme": "operator"}
+        else:
+            raise SpecError(f"Unknown --auth value '{auth_override}'. Use bearer, api-key-header or none.")
     final_base = (base_url or detected_base or "").rstrip("/")
     if not final_base:
+        if is_graphql_spec(spec):
+            raise SpecError(
+                "GraphQL schemas do not carry an endpoint. Pass --base-url "
+                "https://api.example.com/graphql (the exact endpoint; it is pinned)."
+            )
         raise SpecError("No base URL in the spec. Pass --base-url https://api.example.com")
     parsed_base = urllib.parse.urlparse(final_base)
     if parsed_base.scheme not in {"https", "http"} or not parsed_base.hostname:
@@ -1532,6 +2089,7 @@ def generate_server(
         warnings.append({"code": "private_base_url", "detail": f"Base URL host '{hostname}' is private/local but policy does not allow private networks; calls will be blocked at runtime."})
     config = {
         "server_name": server_name,
+        "protocol": "graphql" if is_graphql_spec(spec) else "openapi",
         "base_url": final_base,
         "auth": config_auth,
         "enabled_tools": sorted(enabled_names),
@@ -1555,7 +2113,8 @@ def generate_server(
             "title": f"{tool['name']} ({tool['tier']})",
             "readOnlyHint": tool["tier"] == "read",
             "destructiveHint": tool["tier"] == "destructive",
-            "idempotentHint": tool["method"] in {"GET", "HEAD", "PUT", "DELETE"},
+            "idempotentHint": tool["method"] in {"GET", "HEAD", "PUT", "DELETE"}
+            or (tool.get("graphql") or {}).get("operation_type") == "query",
             "openWorldHint": True,
         }
     manifest = {
@@ -2099,7 +2658,7 @@ def diff_against_generated(
         raise SpecError(f"No tools.manifest.json in {folder}")
     old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     old_tools = {tool["name"]: tool for tool in old_manifest.get("tools", [])}
-    new_tools_list, _warnings = extract_tools(spec, include_tags, exclude_tags)
+    new_tools_list, _warnings = extract_any_tools(spec, include_tags, exclude_tags)
     new_tools = {tool["name"]: tool for tool in new_tools_list}
 
     added = sorted(set(new_tools) - set(old_tools))
