@@ -1,0 +1,66 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:5d5254fa-bd13-5e3b-9f15-f922025ec27f",
+  "version": 1,
+  "metadata": {
+    "tools": [
+      {
+        "vendor": "SpecLeash",
+        "name": "make_sbom.py",
+        "version": "0.7.0"
+      }
+    ],
+    "component": {
+      "type": "application",
+      "name": "specleash",
+      "version": "0.7.0",
+      "description": "Turn an OpenAPI spec into a local MCP server, safe by default.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/muditgauniyaal/specleash"
+        }
+      ],
+      "properties": [
+        {
+          "name": "specleash:runtime_dependencies",
+          "value": "none, Python 3.10+ standard library only"
+        },
+        {
+          "name": "specleash:generated_server_dependencies",
+          "value": "none, standard library only"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "PyYAML",
+      "scope": "optional",
+      "description": "Only needed to read YAML specs: pip install 'specleash[yaml]'. JSON specs need nothing.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "purl": "pkg:pypi/pyyaml"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "specleash",
+      "dependsOn": []
+    }
+  ]
+}

@@ -26,10 +26,22 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 MAX_SPEC_BYTES = 25 * 1024 * 1024
 MAX_SCHEMA_CHARS = 20_000
+# Hard cap on the tool description handed to the model. The poison scan
+# always runs on the full original spec text first, so an instruction
+# hidden past this cap is caught and flagged, never silently cut away.
+MAX_TOOL_DESCRIPTION_CHARS = 1_000
+MAX_SCHEMA_DESCRIPTION_CHARS = 300
+# Parser DoS guards, on top of the 25 MB byte cap. Node counting stops
+# as soon as the budget is exceeded, so checking a YAML anchor bomb is
+# itself bounded work.
+MAX_SPEC_DEPTH = 100
+MAX_SPEC_NODES = 1_000_000
+MAX_OPERATIONS = 20_000
+MAX_POLICY_PATTERN_CHARS = 500
 HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 TIERS = ("read", "write", "sensitive", "admin", "payment", "destructive")
 
@@ -135,6 +147,32 @@ def _fetch_spec(url: str) -> bytes:
     return data
 
 
+def _check_structure(parsed: Any, what: str) -> None:
+    """Bound depth and node count of a parsed document.
+
+    Iterative with an explicit budget: YAML anchors expand into shared
+    references, so a small file can describe an enormous logical tree.
+    Counting each occurrence but stopping at the budget keeps the check
+    itself cheap and catches anchor expansion.
+    """
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_SPEC_NODES:
+            raise SpecError(
+                f"{what} expands to more than {MAX_SPEC_NODES} nodes; refusing to load it. "
+                "This is the shape of a YAML anchor expansion attack, not a real spec."
+            )
+        if depth > MAX_SPEC_DEPTH:
+            raise SpecError(f"{what} is nested deeper than {MAX_SPEC_DEPTH} levels; refusing to load it.")
+        if isinstance(node, dict):
+            stack.extend((value, depth + 1) for value in node.values())
+        elif isinstance(node, list):
+            stack.extend((item, depth + 1) for item in node)
+
+
 def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
     text = data.decode("utf-8", errors="replace").strip()
     if not text:
@@ -144,6 +182,8 @@ def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
             raise SpecError(f"Spec is not valid JSON: {exc}") from exc
+        except RecursionError as exc:
+            raise SpecError("Spec JSON is nested too deeply; refusing to load it.") from exc
     else:
         try:
             import yaml  # type: ignore[import-not-found]
@@ -153,7 +193,11 @@ def _parse_spec_bytes(data: bytes, source: str) -> dict[str, Any]:
                 "Install the optional extra (pip install 'specleash[yaml]') "
                 "or convert the spec to JSON."
             ) from exc
-        parsed = yaml.safe_load(text)
+        try:
+            parsed = yaml.safe_load(text)
+        except Exception as exc:  # yaml.YAMLError and friends
+            raise SpecError(f"Spec is not valid YAML: {exc}") from exc
+    _check_structure(parsed, "Spec")
     if not isinstance(parsed, dict):
         raise SpecError("Spec root must be an object.")
     if "openapi" not in parsed and "swagger" not in parsed:
@@ -209,14 +253,19 @@ def tool_name_from(operation_id: str) -> str:
     return name[:64].rstrip("_") or "operation"
 
 
-def clean_text(value: Any, limit: int = 500) -> str:
+def clean_text(value: Any, limit: int | None = 500) -> str:
     if not isinstance(value, str):
         return ""
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
     text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > limit:
+    if limit is not None and len(text) > limit:
         text = text[: limit - 1].rstrip() + "…"
     return text
+
+
+def full_text(value: Any) -> str:
+    """Cleaned spec text with no truncation, for detection scans."""
+    return clean_text(value, None)
 
 
 _HOMOGLYPHS = str.maketrans({
@@ -351,11 +400,15 @@ def sanitise_schema(
         out["type"] = types[0] if types else "string"
         if "null" in schema.get("type", []):
             out["nullable"] = True
-    description = clean_text(schema.get("description"), 300)
-    if description and not injection_like(description):
-        out["description"] = description
-    elif description:
+    # Scan the full original text before any truncation, so an instruction
+    # hidden past the cap is caught instead of silently cut away.
+    raw_description = full_text(schema.get("description"))
+    if raw_description and not injection_like(raw_description):
+        out["description"] = clean_text(raw_description, MAX_SCHEMA_DESCRIPTION_CHARS)
+    elif raw_description:
         warnings.append({"code": "injection_like_description", "detail": f"{context}: schema description looked like an instruction and was dropped."})
+    if isinstance(out.get("title"), str):
+        out["title"] = clean_text(out["title"], MAX_SCHEMA_DESCRIPTION_CHARS)
     if isinstance(schema.get("pattern"), str) and len(schema["pattern"]) <= 200:
         out["pattern"] = schema["pattern"]
     if isinstance(schema.get("items"), (dict, bool)):
@@ -409,6 +462,19 @@ def sanitise_schema(
 # --------------------------------------------------------------------------
 # Risk classification
 # --------------------------------------------------------------------------
+
+_URL_ARG_WORDS = {"url", "uri", "webhook", "callback", "redirect", "endpoint", "href"}
+
+
+def _is_url_argument(name: str, schema: Any) -> bool:
+    """True for arguments that carry a URL the API will fetch or trust."""
+    if isinstance(schema, dict) and str(schema.get("format", "")).lower() in {
+        "uri", "url", "uri-reference", "iri",
+    }:
+        return True
+    words = set(re.split(r"[^a-z]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()))
+    return bool(words & _URL_ARG_WORDS)
+
 
 def classify(
     method: str,
@@ -692,6 +758,13 @@ def extract_tools(
     exclude = {tag.lower() for tag in (exclude_tags or [])}
 
     paths = spec.get("paths", {})
+    if not isinstance(paths, dict):
+        raise SpecError("Spec 'paths' must be an object mapping paths to operations.")
+    if len(paths) > MAX_OPERATIONS:
+        raise SpecError(
+            f"Spec declares {len(paths)} paths, above the {MAX_OPERATIONS} safety cap. "
+            "Split it or narrow it with tag filters on a smaller spec."
+        )
     # Preserve document order: the first operation to claim a name keeps it.
     for path in paths.keys():
         path_item = resolve_ref(spec, paths[path])
@@ -725,14 +798,26 @@ def extract_tools(
             # clean name and the deprecated/poisoned one gets the suffix.
             name = base_name
 
-            summary = clean_text(operation.get("summary"), 300)
-            description = clean_text(operation.get("description"), 500)
+            # Poison scan runs on the full original text, before the
+            # description cap. Truncating first would silently cut away
+            # an instruction hidden past the cap instead of flagging it.
+            summary = full_text(operation.get("summary"))
+            description = full_text(operation.get("description"))
             flags: list[str] = []
+            if isinstance(raw_operation_id, str) and any(ord(char) > 127 for char in raw_operation_id):
+                # Tool names are normalised to plain ASCII, so lookalike
+                # or zero-width characters cannot create two tools that
+                # render identically. Flag it so a human sees the attempt.
+                flags.append("unicode_operation_id")
+                warnings.append({"code": "unicode_operation_id", "detail": f"{context}: operationId contains non-ASCII or zero-width characters; tool name normalised to '{base_name}'."})
             poisoned = injection_like(summary) or injection_like(description)
             if poisoned:
                 flags.append("injection_like_description")
                 warnings.append({"code": "injection_like_description", "detail": f"{context}: description looked like an instruction to the model; replaced with a neutral description and disabled by default."})
                 summary, description = "", ""
+            elif max(len(summary), len(description)) > MAX_TOOL_DESCRIPTION_CHARS:
+                flags.append("description_truncated")
+                warnings.append({"code": "description_truncated", "detail": f"{context}: summary/description is {max(len(summary), len(description))} chars; tool description capped at {MAX_TOOL_DESCRIPTION_CHARS} chars so it cannot bloat model context."})
             if not summary and not description and not poisoned:
                 flags.append("missing_description")
                 warnings.append({"code": "missing_description", "detail": f"{context}: no summary or description; the model will only see the method and path."})
@@ -785,9 +870,9 @@ def extract_tools(
                 if location not in {"path", "query", "header"}:
                     continue
                 schema = _parameter_schema(spec, param, warnings, f"{context} parameter {param_name}")
-                param_description = clean_text(param.get("description"), 300)
+                param_description = full_text(param.get("description"))
                 if param_description and not injection_like(param_description) and "description" not in schema:
-                    schema["description"] = param_description
+                    schema["description"] = clean_text(param_description, MAX_SCHEMA_DESCRIPTION_CHARS)
                 elif param_description and injection_like(param_description):
                     flags.append("injection_like_description")
                     warnings.append({"code": "injection_like_description", "detail": f"{context}: parameter '{param_name}' description looked like an instruction and was dropped."})
@@ -804,8 +889,23 @@ def extract_tools(
                 else:
                     add_argument("body", body_schema, body_required, "body_root", "body")
 
-            tier, tier_flags, tier_reasons = classify(method, path, operation_id, summary or description, tags, argument_names)
+            tier, tier_flags, tier_reasons = classify(method, path, operation_id, clean_text(summary or description, MAX_TOOL_DESCRIPTION_CHARS), tags, argument_names)
             flags.extend(tier_flags)
+            # URL-typed arguments are SSRF-shaped: the model picks a URL
+            # and the API fetches or redirects to it. Flag every one and
+            # raise the tier to at least sensitive, so the tool is off by
+            # default and enabling it is a deliberate, reviewed act. A
+            # human can override the tier after review.
+            url_args = [
+                arg_name for arg_name, arg_schema in properties.items()
+                if _is_url_argument(arg_name, arg_schema)
+            ]
+            if url_args:
+                flags.append("url_argument")
+                warnings.append({"code": "url_argument", "detail": f"{context}: URL-typed argument(s) {', '.join(sorted(url_args))} are SSRF-shaped; tier raised to at least sensitive and disabled by default."})
+                tier_reasons.append(f"URL-typed argument(s): {', '.join(sorted(url_args))}")
+                if TIERS.index(tier) < TIERS.index("sensitive"):
+                    tier = "sensitive"
             flags = sorted(set(flags))
 
             input_schema: dict[str, Any] = {
@@ -864,7 +964,7 @@ def extract_tools(
                 "confidence": confidence,
                 "file_fields": file_fields,
                 "flags": flags,
-                "description": clean_text(tool_description, 600),
+                "description": clean_text(tool_description, MAX_TOOL_DESCRIPTION_CHARS),
                 "input_schema": input_schema,
                 "output_schema": output_schema,
                 "mapping": mapping,
@@ -1246,6 +1346,36 @@ privileges, not the destination.
 """
 
 
+_NESTED_QUANTIFIER = re.compile(r"\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d)")
+"""A quantified group containing a quantifier: the classic ReDoS shape."""
+
+
+def validate_policy_pattern(pattern: Any, context: str) -> None:
+    """Reject policy regexes that can hang the generated server.
+
+    Patterns are operator-supplied, but the values checked against them
+    are model-supplied, so a catastrophic pattern is a denial of service
+    the model can trigger. Normal allowlist patterns are unaffected.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise SpecError(f"{context}: regex must be a non-empty string.")
+    if len(pattern) > MAX_POLICY_PATTERN_CHARS:
+        raise SpecError(
+            f"{context}: regex is {len(pattern)} chars, above the {MAX_POLICY_PATTERN_CHARS} cap. "
+            "Shorten it; allowlist patterns should be simple."
+        )
+    if _NESTED_QUANTIFIER.search(pattern):
+        raise SpecError(
+            f"{context}: regex {pattern!r} has a nested quantifier (a quantified group "
+            "containing a quantifier), which can hang on model-supplied input. "
+            "Rewrite it without nesting, for example [a-z0-9._%+-]+@example\\.com"
+        )
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise SpecError(f"{context}: regex does not compile: {exc}") from exc
+
+
 def _merged_constraints(policy: dict[str, Any] | None) -> dict[str, Any]:
     """argument_constraints plus the arg_patterns shorthand alias.
 
@@ -1258,6 +1388,10 @@ def _merged_constraints(policy: dict[str, Any] | None) -> dict[str, Any]:
     for tool_name, args in ((policy or {}).get("arg_patterns") or {}).items():
         for arg, pattern in args.items():
             merged.setdefault(tool_name, {}).setdefault(arg, {})["regex"] = pattern
+    for tool_name, args in merged.items():
+        for arg, rules in args.items():
+            if isinstance(rules, dict) and "regex" in rules:
+                validate_policy_pattern(rules["regex"], f"Policy pattern for {tool_name}.{arg}")
     return merged
 
 
@@ -1515,14 +1649,30 @@ def generate_server(
         client_env["SPECLEASH_ALLOW_NON_READ"] = "1"
     if any(tool["tier"] in {"payment", "destructive"} for tool in non_read_enabled):
         client_env["SPECLEASH_ALLOW_HIGH_RISK"] = "1"
-    client_example = {
-        "mcpServers": {
-            server_slug: {
-                "command": "python3",
-                "args": [str((out / "server.py").resolve())],
-                "env": client_env,
-            }
-        }
+    server_entry = {
+        "command": "python3",
+        "args": [str((out / "server.py").resolve())],
+        "env": client_env,
+    }
+    client_example = {"mcpServers": {server_slug: server_entry}}
+    # Ready-to-paste blocks per client, so wiring up is copy, paste,
+    # set one env var, restart. The credential is only ever a
+    # placeholder here; the real value never touches disk.
+    vscode_entry = {"type": "stdio", **server_entry}
+    codex_lines = [
+        f"[mcp_servers.{server_slug}]",
+        'command = "python3"',
+        f"args = [{json.dumps(str((out / 'server.py').resolve()))}]",
+    ]
+    if client_env:
+        codex_lines.append("")
+        codex_lines.append(f"[mcp_servers.{server_slug}.env]")
+        codex_lines.extend(f"{key} = {json.dumps(value)}" for key, value in client_env.items())
+    client_files = {
+        "clients/claude-desktop.json": json.dumps(client_example, indent=2) + "\n",
+        "clients/cursor.json": json.dumps(client_example, indent=2) + "\n",
+        "clients/vscode.json": json.dumps({"servers": {server_slug: vscode_entry}}, indent=2) + "\n",
+        "clients/codex.toml": "\n".join(codex_lines) + "\n",
     }
 
     files: dict[str, str] = {
@@ -1538,10 +1688,13 @@ def generate_server(
         "mcp-client.example.json": json.dumps(client_example, indent=2) + "\n",
         ".gitignore": ".env\n*.log\n__pycache__/\n",
     }
+    files.update(client_files)
     if approval is not None:
         files["approval.json"] = json.dumps(approval, indent=2) + "\n"
     for filename, content in files.items():
-        (out / filename).write_text(content, encoding="utf-8")
+        target = out / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
     try:
         (out / "server.py").chmod(0o755)
     except OSError:
@@ -1632,6 +1785,95 @@ def verify_generated(directory: str | Path) -> dict[str, Any]:
     }
 
 
+def doctor_generated(
+    directory: str | Path,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """One-command health check for a generated folder.
+
+    Answers the questions a stuck user actually has: is the lock intact,
+    where will calls go, is the credential env var set (name only, the
+    value is never read into output), and are any non-read tools on.
+    """
+    import sys as _sys
+
+    env = os.environ if environ is None else environ
+    folder = Path(directory).expanduser()
+    checks: list[dict[str, Any]] = []
+    problems: list[str] = []
+
+    def check(name: str, ok: bool, detail: str, fix: str = "") -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail, "fix": fix})
+        if not ok:
+            problems.append(f"{name}: {detail}" + (f" Fix: {fix}" if fix else ""))
+
+    version = _sys.version_info
+    check(
+        "python", version >= (3, 10),
+        f"Python {version.major}.{version.minor}.{version.micro}",
+        "install Python 3.10 or newer and point your client config at it",
+    )
+    check(
+        "server.py", (folder / "server.py").is_file(),
+        "server.py present" if (folder / "server.py").is_file() else "server.py missing",
+        f"regenerate with: specleash generate <spec> --out {folder} --force",
+    )
+    verification = verify_generated(folder)
+    check(
+        "lock", bool(verification["ok"]),
+        "manifest and snapshot match specleash.lock.json" if verification["ok"]
+        else "; ".join(verification["problems"]),
+        "regenerate instead of editing generated files",
+    )
+    config: dict[str, Any] = {}
+    config_path = folder / "specleash.config.json"
+    if config_path.is_file():
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            config = {}
+    base_url = str(config.get("base_url", ""))
+    parsed = urllib.parse.urlparse(base_url)
+    check(
+        "base_url", bool(parsed.hostname),
+        f"calls go to {parsed.scheme}://{parsed.hostname}{parsed.path}" if parsed.hostname
+        else f"base_url is not a valid URL: {base_url!r}",
+        "set base_url in specleash.config.json, or regenerate with --base-url",
+    )
+    if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
+        check("base_url_https", False,
+              "base_url uses plain http; credentials would travel unencrypted",
+              "use the https base URL for this API")
+    auth = config.get("auth", {}) if isinstance(config.get("auth", {}), dict) else {}
+    env_name = auth.get("env")
+    if auth.get("type", "none") == "none":
+        check("credential", True, "no auth scheme; no credential needed")
+    elif env_name:
+        present = bool(env.get(str(env_name)))
+        check(
+            "credential", present,
+            f"{env_name} is set" if present else f"{env_name} is not set in this environment",
+            f"set {env_name} in your MCP client config env block (see clients/ in this folder), then restart the client",
+        )
+    non_read = verification.get("non_read_enabled") or []
+    check(
+        "non_read_tools", True,
+        f"WARNING: non-read tools enabled: {', '.join(non_read)}" if non_read
+        else "read-only: no non-read tools enabled",
+    )
+    enabled_count = verification.get("enabled_count", 0)
+    total = verification.get("total_tools", 0)
+    check("tools", True, f"{enabled_count} of {total} tools enabled")
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "checks": checks,
+        "directory": str(folder),
+        "base_url": base_url,
+        "non_read_enabled": non_read,
+    }
+
+
 # --------------------------------------------------------------------------
 # Policy as code, approvals, SARIF, diff, audit-log verification
 # --------------------------------------------------------------------------
@@ -1652,18 +1894,26 @@ def load_json_or_yaml(path: str | Path, what: str) -> dict[str, Any]:
     file_path = Path(path).expanduser()
     if not file_path.is_file():
         raise SpecError(f"{what} file not found: {path}")
+    if file_path.stat().st_size > MAX_SPEC_BYTES:
+        raise SpecError(f"{what} file is larger than {MAX_SPEC_BYTES // (1024 * 1024)} MB; refusing to load it.")
     text = file_path.read_text(encoding="utf-8").strip()
     if text.startswith("{"):
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
             raise SpecError(f"{what} file is not valid JSON: {exc}") from exc
+        except RecursionError as exc:
+            raise SpecError(f"{what} file JSON is nested too deeply; refusing to load it.") from exc
     else:
         try:
             import yaml  # type: ignore[import-not-found]
         except ImportError as exc:
             raise SpecError(f"{what} file looks like YAML and PyYAML is not installed. Use JSON or install 'specleash[yaml]'.") from exc
-        parsed = yaml.safe_load(text)
+        try:
+            parsed = yaml.safe_load(text)
+        except Exception as exc:  # yaml.YAMLError and friends
+            raise SpecError(f"{what} file is not valid YAML: {exc}") from exc
+    _check_structure(parsed, f"{what} file")
     if not isinstance(parsed, dict):
         raise SpecError(f"{what} file must contain an object.")
     return parsed

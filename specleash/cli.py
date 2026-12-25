@@ -14,6 +14,7 @@ from .core import (
     audit_spec,
     audit_to_sarif,
     diff_against_generated,
+    doctor_generated,
     generate_server,
     load_json_or_yaml,
     load_policy,
@@ -86,6 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify = sub.add_parser("verify", help="Verify a generated server folder against its lock file.")
     verify.add_argument("directory", help="Generated server folder.")
     verify.add_argument("--json", action="store_true", help="Print the result as JSON.")
+
+    doctor = sub.add_parser("doctor", help="Health-check a generated folder: lock, base URL, credential env var, enabled tools.")
+    doctor.add_argument("directory", help="Generated server folder.")
+    doctor.add_argument("--json", action="store_true", help="Print the result as JSON.")
 
     serve = sub.add_parser("serve", help="Run a generated server over stdio (your MCP client normally does this).")
     serve.add_argument("directory", help="Generated server folder.")
@@ -208,8 +213,10 @@ def main(argv: list[str] | None = None) -> int:
             if env_var:
                 print(f"Credential: set {env_var} in your MCP client config or shell. "
                       "It was not written to disk.")
-            print(f"Next: add the block in {Path(summary['out_dir']) / 'mcp-client.example.json'} "
-                  "to your MCP client, then restart it.")
+            print(f"Next: paste the ready block for your client from "
+                  f"{Path(summary['out_dir']) / 'clients'} (claude-desktop, cursor, vscode, codex), "
+                  "set the credential env var, then restart the client.")
+            print(f"Stuck? Run: specleash doctor {summary['out_dir']}")
             print(f"Audit first if you have not: specleash audit {args.spec}")
             return 0
 
@@ -226,6 +233,20 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAILED: {result['directory']}")
                 for problem in result["problems"]:
                     print(f"  - {problem}")
+            return 0 if result["ok"] else 1
+
+        if args.command == "doctor":
+            result = doctor_generated(args.directory)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                for entry in result["checks"]:
+                    mark = "ok  " if entry["ok"] else "FAIL"
+                    print(f"[{mark}] {entry['name']}: {entry['detail']}")
+                    if not entry["ok"] and entry["fix"]:
+                        print(f"       fix: {entry['fix']}")
+                print("Doctor: " + ("all good, restart your MCP client if tools do not appear."
+                                     if result["ok"] else "problems above, each with its fix."))
             return 0 if result["ok"] else 1
 
         if args.command == "serve":

@@ -7,12 +7,26 @@
 
 Turn an OpenAPI spec into a local MCP server, safe by default.
 
-> **Disclaimer:** Experimental software, provided "as is" with no warranty.
-> You use it entirely at your own risk. The author holds no responsibility
-> or liability for any damage, data loss, security incident, or other harm
-> arising from its use, including through generated MCP servers. Review
-> every tool you enable and use least-privilege credentials. Full text:
-> [DISCLAIMER.md](DISCLAIMER.md).
+[![M8ven Verified Publisher](https://m8ven.ai/badge/mcp/muditgauniyaal/specleash?variant=verified)](https://m8ven.ai/mcp/muditgauniyaal/specleash?s=readme)
+
+> Experimental, provided "as is" with no warranty; you use it entirely at
+> your own risk. Full text: [DISCLAIMER.md](DISCLAIMER.md).
+
+<p align="center">
+  <img src="assets/demo-audit.svg" alt="specleash audit examples/messy-api.json: 12 operations classified, only 2 read tools enabled, deletes, payment, admin and a poisoned description all flagged and off by default" width="886">
+</p>
+
+That is real output from `specleash audit examples/messy-api.json`, a
+deliberately nasty fictional spec. Regenerate it any time with
+`python3 tools/make_demo.py`.
+
+```bash
+# Coming with the v0.7.0 release (not on PyPI yet):
+uvx specleash audit ./openapi.json        # or: pip install specleash
+
+# Until then, from a clone:
+git clone https://github.com/muditgauniyaal/specleash && cd specleash && pip install -e .
+```
 
 Most OpenAPI-to-MCP converters expose every endpoint as a tool. That hands a
 model your delete, payment and admin endpoints along with the harmless reads,
@@ -32,6 +46,10 @@ SpecLeash does the conversion with a leash on:
 - **Poisoned descriptions are caught.** Spec text that looks like an
   instruction to the model ("ignore previous instructions...") is replaced
   with a neutral description and the tool is disabled until you review it.
+  The scan runs on the full original text before descriptions are capped
+  at 1,000 chars, so an instruction hidden at the end of a 20 KB
+  description is flagged, not silently cut away. Hostile-spec behaviour
+  is covered by an adversarial test suite: [docs/ADVERSARIAL.md](docs/ADVERSARIAL.md).
 - **Credentials stay yours.** The generated server reads its token from an
   environment variable at call time. Nothing is hosted, nothing is uploaded,
   no key is ever written to disk by SpecLeash.
@@ -48,7 +66,8 @@ No dependencies to audit, nothing to install on the machine that runs it.
 ## Quickstart
 
 Requires Python 3.10+. JSON specs work out of the box; YAML specs need the
-optional `PyYAML` extra.
+optional `PyYAML` extra. A PyPI release (`uvx specleash` / `pip install
+specleash`) lands with v0.7.0; until it is published, install from a clone:
 
 ```bash
 git clone https://github.com/muditgauniyaal/specleash
@@ -67,14 +86,14 @@ specleash generate https://petstore3.swagger.io/api/v3/openapi.json \
 specleash verify ./petstore-mcp
 ```
 
-Then add the block from `petstore-mcp/mcp-client.example.json` to your MCP
-client (Claude Desktop, Cursor, and similar clients use the same
-`mcpServers` shape), set the credential environment variable it names, and
-restart the client. On the Petstore demo that gives you 6 read tools out of
+Then paste the ready block for your client from `petstore-mcp/clients/`
+(Claude Desktop, Cursor, VS Code, Codex), set the credential environment
+variable it names, and restart the client. Stuck? `specleash doctor
+./petstore-mcp` checks the folder and prints the fix for each problem. On the Petstore demo that gives you 6 read tools out of
 19 operations. The deletes, the order placement and the login endpoint stay
 off.
 
-No clone needed for a quick look:
+From the clone, no install needed for a quick look:
 
 ```bash
 python3 -m specleash audit examples/messy-api.json
@@ -199,6 +218,7 @@ my-mcp/
   provenance.json            generator, source, policy hash, enabled tools
   approval.json              present when non-read tools were approved
   mcp-client.example.json    ready-made client config block
+  clients/                   paste-ready blocks: claude-desktop, cursor, vscode, codex
   README.md                  how to run and enable tools
 ```
 
@@ -219,17 +239,24 @@ outcome; never arguments or credentials). Verify it any time with
 python3 -m unittest discover -s tests -v
 ```
 
-52 tests cover classification, policy gates, approvals, the two-key runtime
+86 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
-echoed-secret redaction. The tool was also checked against the live
+echoed-secret redaction. `tests/test_adversarial.py` covers hostile specs:
+credential redirection via `servers[]`, remote `$ref`s, `Authorization`
+parameter override, dangerous operations, poison hidden in oversized
+descriptions, and credential-carrying redirects (see
+[docs/ADVERSARIAL.md](docs/ADVERSARIAL.md)). `tests/test_hardening.py`
+covers path traversal, header injection, SSRF-shaped URL arguments,
+parser DoS payloads, policy regex safety, response injection markers,
+unicode tool names, doctor, client snippets, and seeded spec fuzzing. The tool was also checked against the live
 Petstore spec and the full GitHub REST API spec during development. CI runs
 the tests plus CodeQL and Bandit.
 
 ## Status
 
-Alpha, 0.6.0, experimental. Provided as-is under the MIT license, with no
+Alpha, 0.7.0, experimental. Provided as-is under the MIT license, with no
 warranty and no support guarantee. Issues and pull requests are welcome;
 see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: see
 [SECURITY.md](SECURITY.md).

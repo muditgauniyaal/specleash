@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="886" height="1053" viewBox="0 0 886 1053" role="img" aria-label="Terminal output of specleash audit examples/messy-api.json">
+<rect width="886" height="1053" rx="12" fill="#0B1220"/>
+<rect x="0.5" y="0.5" width="885" height="1052" rx="12" fill="none" stroke="#1E293B"/>
+<rect width="886" height="40" rx="12" fill="#0F172A"/>
+<rect y="28" width="886" height="12" fill="#0F172A"/>
+<circle cx="22" cy="20" r="6" fill="#F87171"/>
+<circle cx="42" cy="20" r="6" fill="#F59E0B"/>
+<circle cx="62" cy="20" r="6" fill="#4ADE80"/>
+<text x="443" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#64748B">specleash audit</text>
+<text x="22" y="76" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5"><tspan fill="#F59E0B">$ </tspan><tspan fill="#F8FAFC">specleash audit examples/messy-api.json</tspan></text>
+<text x="22" y="94" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">SpecLeash audit: Acme Widgets (API 2.1, OpenAPI 3.0.3)</text>
+<text x="22" y="114" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">Base URL: https://api.example.com/v2</text>
+<text x="22" y="132" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">Auth: api_key_header via scheme &#x27;apiKey&#x27;</text>
+<text x="22" y="170" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">Operations: 12</text>
+<text x="22" y="190" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  read             4  (enabled by default)</text>
+<text x="22" y="208" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  write            3  (disabled by default)</text>
+<text x="22" y="228" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  sensitive        1  (disabled by default)</text>
+<text x="22" y="246" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  admin            1  (disabled by default)</text>
+<text x="22" y="266" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  payment          1  (disabled by default)</text>
+<text x="22" y="284" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F87171">  destructive      2  (disabled by default)</text>
+<text x="22" y="322" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">Enabled by default: 2 of 12</text>
+<text x="22" y="342" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">Readiness: review needed</text>
+<text x="22" y="380" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">Warnings (11):</text>
+<text x="22" y="398" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [missing_operation_id] GET /no-description: no operationId; a tool name was generated from the method</text>
+<text x="22" y="418" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      and path.</text>
+<text x="22" y="436" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [missing_description] GET /no-description: no summary or description; the model will only see the</text>
+<text x="22" y="456" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      method and path.</text>
+<text x="22" y="474" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [missing_description] GET /old: no summary or description; the model will only see the method and</text>
+<text x="22" y="494" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      path.</text>
+<text x="22" y="512" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [deprecated] GET /old: marked deprecated; disabled by default.</text>
+<text x="22" y="532" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [multipart_body] POST /upload: multipart/file-upload body; disabled by default, and when enabled the</text>
+<text x="22" y="550" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      file must live inside the configured upload_dir.</text>
+<text x="22" y="570" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [duplicate_operation_id] GET /widgets: operationId &#x27;listWidgets&#x27; is used more than once; tool names</text>
+<text x="22" y="588" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      were de-duplicated.</text>
+<text x="22" y="608" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [auth_parameter_excluded] GET /widgets: parameter &#x27;X-API-Key&#x27; looks like a credential and was excluded</text>
+<text x="22" y="626" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      from tool arguments.</text>
+<text x="22" y="646" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [cookie_parameter] GET /widgets: cookie parameter &#x27;session&#x27; excluded; cookies are credentials, not</text>
+<text x="22" y="664" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      tool arguments.</text>
+<text x="22" y="684" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F87171">  [injection_like_description] GET /widgets/{id}: description looked like an instruction to the model;</text>
+<text x="22" y="702" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      replaced with a neutral description and disabled by default.</text>
+<text x="22" y="722" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [oauth_manual_token] Auth scheme &#x27;oauth&#x27; is oauth2. Supply an access token via the environment</text>
+<text x="22" y="740" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      variable, or configure auth.refresh in specleash.config.json with a refresh token and the</text>
+<text x="22" y="760" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      generated server will renew access tokens itself.</text>
+<text x="22" y="778" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  [multiple_auth_schemes] Multiple auth schemes found; using &#x27;apiKey&#x27;. Change it in</text>
+<text x="22" y="798" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">      specleash.config.json if that is wrong.</text>
+<text x="22" y="836" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F8FAFC">Disabled by default (enable deliberately, one by one):</text>
+<text x="22" y="854" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  read         GET    /widgets/{id}  (get_widget) [injection_like_description]</text>
+<text x="22" y="874" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  read         GET    /old  (list_widgets_2) [deprecated, missing_description]</text>
+<text x="22" y="892" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  write        POST   /widgets  (create_widget)</text>
+<text x="22" y="912" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  write        POST   /search  (search_widgets) [read_like_post]</text>
+<text x="22" y="930" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  write        POST   /upload  (upload_file) [file_upload]</text>
+<text x="22" y="950" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#CBD5E1">  sensitive    GET    /export/all  (export_all) [suspicious_read]</text>
+<text x="22" y="968" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  admin        POST   /admin/users/{id}/grant  (grant_admin)</text>
+<text x="22" y="988" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F59E0B">  payment      POST   /billing/charge  (charge_card)</text>
+<text x="22" y="1006" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F87171">  destructive  DELETE /widgets/{id}  (delete_widget)</text>
+<text x="22" y="1026" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#F87171">  destructive  GET    /widgets/{id}/delete  (delete_widget_legacy) [suspicious_read]</text>
+</svg>
