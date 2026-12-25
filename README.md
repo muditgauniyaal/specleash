@@ -21,11 +21,7 @@ Enabled by default: 2 of 12
 ```
 
 ```bash
-# Coming with the v0.7.0 release (not on PyPI yet):
 uvx specleash audit ./openapi.json        # or: pip install specleash
-
-# Until then, from a clone:
-git clone https://github.com/muditgauniyaal/specleash && cd specleash && pip install -e .
 ```
 
 Most OpenAPI-to-MCP converters expose every endpoint as a tool. That hands a
@@ -66,13 +62,10 @@ No dependencies to audit, nothing to install on the machine that runs it.
 ## Quickstart
 
 Requires Python 3.10+. JSON specs work out of the box; YAML specs need the
-optional `PyYAML` extra. A PyPI release (`uvx specleash` / `pip install
-specleash`) lands with v0.7.0; until it is published, install from a clone:
+optional `PyYAML` extra (`pip install 'specleash[yaml]'`).
 
 ```bash
-git clone https://github.com/muditgauniyaal/specleash
-cd specleash
-pip install -e .            # or: pip install -e '.[yaml]' for YAML specs
+pip install specleash       # or run without installing: uvx specleash ...
 
 # 1. Audit before you generate anything
 specleash audit https://petstore3.swagger.io/api/v3/openapi.json
@@ -236,10 +229,13 @@ outcome; never arguments or credentials). Verify it any time with
 ## Development
 
 ```bash
+git clone https://github.com/muditgauniyaal/specleash
+cd specleash
+pip install -e .
 python3 -m unittest discover -s tests -v
 ```
 
-86 tests cover classification, policy gates, approvals, the two-key runtime
+89 tests cover classification, policy gates, approvals, the two-key runtime
 gate, SARIF output, the diff gate, hash-chained audit logs, lock
 verification, the stdio runtime, dry-run secret handling, and a real HTTP
 call against a local test server including redirect refusal and
