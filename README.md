@@ -12,13 +12,13 @@ Turn an OpenAPI spec into a local MCP server, safe by default.
 > Experimental, provided "as is" with no warranty; you use it entirely at
 > your own risk. Full text: [DISCLAIMER.md](DISCLAIMER.md).
 
-<p align="center">
-  <img src="assets/demo-audit.svg" alt="specleash audit examples/messy-api.json: 12 operations classified, only 2 read tools enabled, deletes, payment, admin and a poisoned description all flagged and off by default" width="886">
-</p>
+Point it at a nasty spec and the dangerous tools stay off:
 
-That is real output from `specleash audit examples/messy-api.json`, a
-deliberately nasty fictional spec. Regenerate it any time with
-`python3 tools/make_demo.py`.
+```text
+$ specleash audit examples/messy-api.json
+Enabled by default: 2 of 12
+  destructive  GET    /widgets/{id}/delete  (delete_widget_legacy) [suspicious_read]
+```
 
 ```bash
 # Coming with the v0.7.0 release (not on PyPI yet):
